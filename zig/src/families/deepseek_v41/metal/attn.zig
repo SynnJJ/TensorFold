@@ -174,8 +174,15 @@ pub fn output(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
     try f.actq(&x.p.fused, e, cv(f.Ref, s.o), cv(f.Ref, s.oq), g.Strides{ .k = kg, .nb = R, .na = G, .sa = kg, .sb = c.heads * c.head_dim, .ta = R * kg, .tb = kg });
     e.barrier();
     if (w.x3) |*m| {
-        // an EXL3 pack holds each group of wo_a as its own matrix: one launch a group, its input and output R rows on
-        for (m.m.wo_a[0..G], 0..) |o, gi| try x.x3Proj(e, o orelse return error.MissingProjection, plus(s.oq, gi * R * kg * 2), plus(s.oa, gi * R * ol * 2), false);
+        const batched_ok = if (m.wo_a_desc) |desc| blk: {
+            if (x.p.x3) |*p| if (m.wo_a_groups == G) {
+                break :blk try pipelines.exl3.woABatched(p, e, desc, G, kg, ol, s.oq, s.oa, R, s.x3);
+            };
+            break :blk false;
+        } else false;
+        if (!batched_ok) {
+            for (m.m.wo_a[0..G], 0..) |o, gi| try x.x3Proj(e, o orelse return error.MissingProjection, plus(s.oq, gi * R * kg * 2), plus(s.oa, gi * R * ol * 2), false);
+        }
     } else {
         // wo_a's groups in one dispatch: group gi's input, weight rows, scales and output a fixed stride on
         const wg: weights.Fp8 = .{ .w = w.wo_a.w, .s = w.wo_a.s, .k = kg, .n = ol };

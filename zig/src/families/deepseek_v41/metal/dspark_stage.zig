@@ -352,5 +352,6 @@ pub fn head(x: *const Ctx, e: mtl.ComputeEncoder, top: *const weights.Top, d: *c
     g.rmsnorm(gp, e, b.hf, d.norm, b.hfn, x.rows, c.hidden, c.eps);
     e.barrier();
     if (d.head) |h| return x.proj(e, b.hfn, h.fp8, b.logits, true);
+    if (top.head_x3) |h| return x.x3Proj(e, h, b.hfn, b.logits, true);
     try g.mv(gp, e, b.hfn, top.head, b.logits, x.rows, c.hidden, c.vocab, true);
 }

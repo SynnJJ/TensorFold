@@ -131,7 +131,7 @@ pub const Boot = struct {
         errdefer b.p.deinit();
         var pack = if (o.bound) |bn| try host.pack.Pack.openBound(a, io, bn) else try host.pack.Pack.open(a, io, dir);
         defer pack.deinit();
-        b.w = try model_weights.Model.loadRange(a, io, b.device, b.queue, &pack, c, first_layer, null);
+        b.w = try model_weights.Model.loadRange(a, io, b.device, b.queue, &pack, c, first_layer, b.device.maxWorkingSet());
         errdefer b.w.deinit();
         if (ps) |x| try fits(b.device, c, x, slots);
         if (o.drafts and c.mtp_layers > 0) b.ds = try dspark.loadWeights(a, io, b.device, &pack, c);
@@ -255,7 +255,7 @@ pub const Boot = struct {
         // a boot that serves Engram layers proves the tables match the release: the manifest, headers, sampled rows
         const full = try environment.read(u32, "TF_DSV41_ENGRAM_VERIFY", 0) == 1;
         const em = host.engram_manifest;
-        const ck = em.check(b.a, io, dir, rows_dir, full) catch |e| {
+        const ck = (if (c.format == .exl3) em.checkStandalone(b.a, io, rows_dir, full) else em.check(b.a, io, dir, rows_dir, full)) catch |e| {
             switch (e) {
                 error.EngramManifestMissing => std.log.err("dsv41 metal: no {s} beside the Engram tables {s}: run tf-dsv41-engram-pack pack", .{ em.filename, rows_dir }),
                 error.EngramManifestBad => std.log.err("dsv41 metal: the Engram manifest {s}/{s} is missing or unreadable", .{ rows_dir, em.filename }),

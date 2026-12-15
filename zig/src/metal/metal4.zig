@@ -29,7 +29,7 @@ const flush_device: usize = 1;
 /// Command buffers a queue keeps; a slot is begun again once its last commit has completed.
 pub const ring = 64;
 pub const page_bytes: usize = 256 << 10;
-pub const max_pages = 32;
+pub const max_pages = 256;
 const max_events = 4;
 /// Feedback kept a slot, by commit: a reader is never more than one commit behind.
 const history = 4;

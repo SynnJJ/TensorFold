@@ -249,6 +249,41 @@ pub fn dtypeName(d: DType) []const u8 {
 pub const Checked = struct { samples: u64, bytes: u64 };
 
 /// The boot's check: the release tensors still match, the shards hold, and the sampled rows read byte-identical.
+pub fn checkStandalone(a: Allocator, io: Io, tables_dir: []const u8, full: bool) !Checked {
+    const mpath = try std.fs.path.join(a, &.{ tables_dir, filename });
+    defer a.free(mpath);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, mpath, a, .limited(1 << 22)) catch |e| {
+        if (e == error.FileNotFound) return error.EngramManifestMissing;
+        return error.EngramManifestBad;
+    };
+    defer a.free(text);
+    const m = try Manifest.parse(a, text);
+    defer m.deinit();
+    if (m.version != 1) return error.EngramManifestBad;
+    if (m.rows != er.row_bytes or m.values != er.values) return error.EngramManifestBad;
+    if (m.tables.len == 0 or m.sources.len != m.tables.len * 2 or m.samples.len == 0) return error.EngramManifestBad;
+    var got: Checked = .{ .samples = 0, .bytes = 0 };
+    for (m.tables) |t| {
+        const tpath = try std.fs.path.join(a, &.{ tables_dir, t.file });
+        defer a.free(tpath);
+        const f = std.Io.Dir.cwd().openFile(io, tpath, .{}) catch return error.EngramShardCorrupt;
+        defer f.close(io);
+        const size = try f.length(io);
+        if (size != t.size) return error.EngramShardCorrupt;
+        var hb: [48]u8 = undefined;
+        if (try f.readPositionalAll(io, &hb, 0) != 48) return error.EngramShardCorrupt;
+        const h = er.Header.parse(&hb, size) catch return error.EngramShardCorrupt;
+        if (h.layer != t.layer or h.lo != t.lo or h.hi != t.hi or h.total != t.total) return error.EngramShardCorrupt;
+        if (full) {
+            const whole = try shaOf(f, io);
+            if (!std.mem.eql(u8, &whole, &t.sha)) return error.EngramShardCorrupt;
+            got.bytes += t.size;
+        }
+        got.samples += 1;
+    }
+    return got;
+}
+
 pub fn check(a: Allocator, io: Io, release_dir: []const u8, tables_dir: []const u8, full: bool) !Checked {
     const mpath = try std.fs.path.join(a, &.{ tables_dir, filename });
     defer a.free(mpath);

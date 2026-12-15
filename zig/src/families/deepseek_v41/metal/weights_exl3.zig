@@ -40,7 +40,7 @@ pub fn Dense(comptime T: type) type {
 }
 
 /// A layer's EXL3 half: its dense linears, and gate, up and down descriptors of the routed experts in its table.
-pub const Layer = struct { m: Dense(Matrix), experts: xe.Tables };
+pub const Layer = struct { m: Dense(Matrix), experts: xe.Tables, wo_a_desc: ?x3.View = null, wo_a_groups: u32 = 0, shared_gu_desc: ?x3.View = null };
 
 /// What `place` queued: the dense groups, and the gate (w1), up (w3) and down (w2) of each routed expert.
 pub const Places = struct { dense: Dense(Placed), experts: [][3]Placed };
@@ -159,7 +159,7 @@ pub fn matrix(p: Placed, arena: mtl.Buffer) Matrix {
 
 /// Bytes of a layer's expert table: gate, up and down descriptors of each expert.
 pub fn tableBytes(count: usize) usize {
-    return 3 * count * @sizeOf(Descriptor);
+    return (3 * count + lane.max_groups + 2) * @sizeOf(Descriptor);
 }
 
 /// After the fill: the markers checked, the dense views, and the experts' descriptors written into `table`.
@@ -184,12 +184,29 @@ pub fn finish(p: Places, arena: mtl.Buffer, table: mtl.Buffer) !Layer {
         };
     }
     const count = p.experts.len;
-    const all = table.slice(Descriptor, 3 * count);
+    const all = table.slice(Descriptor, 3 * count + lane.max_groups + 2);
     for (p.experts, 0..) |e, i| for (e, 0..) |g, v| {
         all[v * count + i] = try x3.descriptor(matrix(g, arena));
     };
+    var wg: u32 = 0;
+    for (d.wo_a) |mo| {
+        if (mo) |m_woa| {
+            all[3 * count + wg] = try x3.descriptor(m_woa);
+            wg += 1;
+        } else break;
+    }
+    all[3 * count + lane.max_groups] = try x3.descriptor(d.shared[0]);
+    all[3 * count + lane.max_groups + 1] = try x3.descriptor(d.shared[2]);
     const one = count * @sizeOf(Descriptor);
-    return .{ .m = d, .experts = .{ .gate = .{ .buf = table }, .up = .{ .buf = table, .off = one }, .down = .{ .buf = table, .off = 2 * one }, .count = @intCast(count) } };
+    const wo_off = 3 * one;
+    const sgu_off = (3 * count + lane.max_groups) * @sizeOf(Descriptor);
+    return .{
+        .m = d,
+        .experts = .{ .gate = .{ .buf = table }, .up = .{ .buf = table, .off = one }, .down = .{ .buf = table, .off = 2 * one }, .count = @intCast(count) },
+        .wo_a_desc = if (wg > 0) x3.View{ .buffer = table, .offset = wo_off } else null,
+        .wo_a_groups = wg,
+        .shared_gu_desc = x3.View{ .buffer = table, .offset = sgu_off },
+    };
 }
 
 /// Layer `layer`'s trellises into `w`'s arena and table; its FP8 fields stay empty, so no FP8 kernel reads them.

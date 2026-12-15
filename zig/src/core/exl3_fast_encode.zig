@@ -136,7 +136,7 @@ pub fn encodeDense(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, x: Vie
     if (!opts.prerotated) encodeRotateIn(p, e, x, m.suh, scratch, a, r, routes, scratch);
     const rot_in = if (opts.prerotated) x else scratch;
 
-    if (a.routed == 0 and a.rows <= 8) {
+    if (a.routed == 0 and a.rows <= 16) {
         if (dispatch.fastHalvesIdx(a.halves)) |hi| {
             const pick = dispatch.fastRowPick(a.rows);
             const want_narrow = opts.no_epilogue or opts.force_narrow or (a.n <= p.narrow_n);

@@ -7,7 +7,7 @@ inline void tf_exl3_fast_dense_loop(const device half* x, const device uchar* ba
                                     uint b0, uint b1, TfFastWalk walk, const device half* tab,
                                     uint lane, uint n_sg, uint k_sg, threadgroup float* red_buf) {
   constexpr uint S = H >> 1u;
-  constexpr bool Two = (H <= 8u);
+  constexpr bool Two = (H <= 6u || H == 8u);
   const uint xoff = 2u * (lane & 3u);
   uint p0 = 0u, p1 = 0u, p2 = 0u;
   if (b0 < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(b0) * ks, walk, p0, p1, p2);
@@ -21,14 +21,14 @@ inline void tf_exl3_fast_dense_loop(const device half* x, const device uchar* ba
       const device half* xr = x + ulong(row0) * k_dim + (bb << 4u) + xoff;
       const half2 xa = *(const device half2*)xr;
       const half2 xb = *(const device half2*)(xr + 8u);
-      a0 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 0>(c0, c1), tab)), a0);
-      a1 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 1>(c0, c1), tab)), a1);
-      a2 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 2>(c0, c1), tab)), a2);
-      a3 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 3>(c0, c1), tab)), a3);
-      a4 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 4>(c0, c1), tab)), a4);
-      a5 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 5>(c0, c1), tab)), a5);
-      a6 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 6>(c0, c1), tab)), a6);
-      a7 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 7>(c0, c1), tab)), a7);
+      a0 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 0>(c0, c1, w2), tab)), a0);
+      a1 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 1>(c0, c1, w2), tab)), a1);
+      a2 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 2>(c0, c1, w2), tab)), a2);
+      a3 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 3>(c0, c1, w2), tab)), a3);
+      a4 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 4>(c0, c1, w2), tab)), a4);
+      a5 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 5>(c0, c1, w2), tab)), a5);
+      a6 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 6>(c0, c1, w2), tab)), a6);
+      a7 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 7>(c0, c1, w2), tab)), a7);
     }
     float s0 = (a0 + a1) + (a2 + a3);
     float s1 = (a4 + a5) + (a6 + a7);
@@ -60,7 +60,7 @@ inline void tf_exl3_fast_dense_loop(const device half* x, const device uchar* ba
           xb[r] = half2(0.0h);
         }
       }
-      tf_fast_accum_multi<S, R, Mul1>(c0, c1, tab, xa, xb, acc0, acc1);
+      tf_fast_accum_multi_ex<H, R, Mul1>(c0, c1, w2, tab, xa, xb, acc0, acc1);
     }
     TF_FAST_UNROLL
     for (uint r = 0; r < R; ++r) {
@@ -163,6 +163,11 @@ TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r2, 12, 2, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r4, 12, 4, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r5, 12, 5, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r6, 12, 6, 2)
+TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h16_r1, 16, 1, 2)
+TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h16_r2, 16, 2, 2)
+TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h16_r4, 16, 4, 2)
+TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h16_r5, 16, 5, 2)
+TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h16_r6, 16, 6, 2)
 
 // 2. NARROW-MATRIX 16-COLUMN DECODE (16 warps for R<=2, 8 warps for R>=4).
 template <uint H, uint R, uint W, bool Mul1, bool Aligned4>
@@ -171,7 +176,7 @@ inline void tf_exl3_fast_narrow_loop(const device half* x, const device uchar* b
                                      uint b0, uint b1, TfFastWalk walk, const device half* tab,
                                      uint lane, uint sg, threadgroup float* red_buf) {
   constexpr uint S = H >> 1u;
-  constexpr bool Two = (H <= 8u);
+  constexpr bool Two = (H <= 6u || H == 8u);
   const uint xoff = 2u * (lane & 3u);
   uint p0 = 0u, p1 = 0u, p2 = 0u;
   if (b0 < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(b0) * ks, walk, p0, p1, p2);
@@ -185,14 +190,14 @@ inline void tf_exl3_fast_narrow_loop(const device half* x, const device uchar* b
       const device half* xr = x + ulong(row0) * k_dim + (bb << 4u) + xoff;
       const half2 xa = *(const device half2*)xr;
       const half2 xb = *(const device half2*)(xr + 8u);
-      a0 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 0>(c0, c1), tab)), a0);
-      a1 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 1>(c0, c1), tab)), a1);
-      a2 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 2>(c0, c1), tab)), a2);
-      a3 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 3>(c0, c1), tab)), a3);
-      a4 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 4>(c0, c1), tab)), a4);
-      a5 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 5>(c0, c1), tab)), a5);
-      a6 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 6>(c0, c1), tab)), a6);
-      a7 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 7>(c0, c1), tab)), a7);
+      a0 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 0>(c0, c1, w2), tab)), a0);
+      a1 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 1>(c0, c1, w2), tab)), a1);
+      a2 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 2>(c0, c1, w2), tab)), a2);
+      a3 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 3>(c0, c1, w2), tab)), a3);
+      a4 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 4>(c0, c1, w2), tab)), a4);
+      a5 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 5>(c0, c1, w2), tab)), a5);
+      a6 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 6>(c0, c1, w2), tab)), a6);
+      a7 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 7>(c0, c1, w2), tab)), a7);
     }
     float s0 = (a0 + a1) + (a2 + a3);
     float s1 = (a4 + a5) + (a6 + a7);
@@ -224,7 +229,7 @@ inline void tf_exl3_fast_narrow_loop(const device half* x, const device uchar* b
           xb[r] = half2(0.0h);
         }
       }
-      tf_fast_accum_multi<S, R, Mul1>(c0, c1, tab, xa, xb, acc0, acc1);
+      tf_fast_accum_multi_ex<H, R, Mul1>(c0, c1, w2, tab, xa, xb, acc0, acc1);
     }
     TF_FAST_UNROLL
     for (uint r = 0; r < R; ++r) {
@@ -314,6 +319,11 @@ TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r2, 12, 2, 16)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r4, 12, 4,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r5, 12, 5,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r6, 12, 6,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h16_r1, 16, 1, 16)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h16_r2, 16, 2, 16)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h16_r4, 16, 4,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h16_r5, 16, 5,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h16_r6, 16, 6,  8)
 
 // 3. 16-COLUMN MULTI-ROW BATCHED-MATRIX DECODE (8 warps = 256 threads).
 template <uint H, uint R, uint W, bool Mul1, bool Aligned4>
@@ -322,7 +332,7 @@ inline void tf_exl3_fast_batched_loop(const device half* x, const device uchar* 
                                       uint b0, uint b1, TfFastWalk walk, const device half* tab,
                                       uint lane, uint sg, threadgroup float* red_buf) {
   constexpr uint S = H >> 1u;
-  constexpr bool Two = (H <= 8u);
+  constexpr bool Two = (H <= 6u || H == 8u);
   const uint xoff = 2u * (lane & 3u);
   uint p0 = 0u, p1 = 0u, p2 = 0u;
   if (b0 < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(b0) * ks, walk, p0, p1, p2);
@@ -347,7 +357,7 @@ inline void tf_exl3_fast_batched_loop(const device half* x, const device uchar* 
         xb[r] = half2(0.0h);
       }
     }
-    tf_fast_accum_multi<S, R, Mul1>(c0, c1, tab, xa, xb, acc0, acc1);
+    tf_fast_accum_multi_ex<H, R, Mul1>(c0, c1, w2, tab, xa, xb, acc0, acc1);
   }
   TF_FAST_UNROLL
   for (uint r = 0; r < R; ++r) {

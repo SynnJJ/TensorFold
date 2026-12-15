@@ -11,7 +11,7 @@ pub const max_k: usize = 8192;
 /// The rotated fp16 rows of one launch, [row][K]: the one serial lane's buffer, taken only by a load.
 pub const rot_lane_bytes: usize = max_rows * max_k * 2;
 /// The widths with a tensor kernel, in halves.
-pub const halves_set = [_]u16{ 4, 6, 8, 10, 12 };
+pub const halves_set = [_]u16{ 4, 6, 8, 10, 12, 16 };
 
 /// Launches on the tensor path so far, process-wide: one a rotated prepass and its dense kernel.
 pub var dispatches_tensorops = std.atomic.Value(u64).init(0);

@@ -37,6 +37,9 @@ pub const Pipes = struct {
     gate_up: x3.gate_up.Pipelines,
     experts: xe.Pipelines,
     fast: ?x3_fast.Pipelines = null,
+    wo_a_routes: ?mtl.Buffer = null,
+    shared_gu_routes: ?mtl.Buffer = null,
+    shared_gu_in_ids: ?mtl.Buffer = null,
     tensorops: ?x3_to.Pipelines = null,
     tensorops_moe: ?x3_to_moe.Pipelines = null,
 
@@ -73,12 +76,52 @@ pub const Pipes = struct {
             try x3_fast.Pipelines.loadWith(device, .{ .moe128 = opts.moe128 })
         else
             null;
-        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .tensorops = to, .tensorops_moe = tom };
+        var wo_r: ?mtl.Buffer = null;
+        if (fp != null) {
+            const total_u32 = max_groups * (16 * 17 / 2);
+            const buf = try device.buffer(total_u32 * 4, mtl.ResourceOptions.shared);
+            const sl = buf.slice(u32, total_u32);
+            var pos: usize = 0;
+            for (1..17) |rr| {
+                for (0..max_groups) |g| {
+                    for (0..rr) |_| {
+                        sl[pos] = @intCast(g);
+                        pos += 1;
+                    }
+                }
+            }
+            wo_r = buf;
+        }
+        var sgu_r: ?mtl.Buffer = null;
+        var sgu_i: ?mtl.Buffer = null;
+        if (fp != null) {
+            const total_sgu = 2 * (16 * 17 / 2);
+            const rbuf = try device.buffer(total_sgu * 4, mtl.ResourceOptions.shared);
+            const ibuf = try device.buffer(total_sgu * 4, mtl.ResourceOptions.shared);
+            const rsl = rbuf.slice(u32, total_sgu);
+            const isl = ibuf.slice(u32, total_sgu);
+            var pos: usize = 0;
+            for (1..17) |rr| {
+                for (0..2) |g| {
+                    for (0..rr) |row_i| {
+                        rsl[pos] = @intCast(g);
+                        isl[pos] = @intCast(row_i);
+                        pos += 1;
+                    }
+                }
+            }
+            sgu_r = rbuf;
+            sgu_i = ibuf;
+        }
+        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .wo_a_routes = wo_r, .shared_gu_routes = sgu_r, .shared_gu_in_ids = sgu_i, .tensorops = to, .tensorops_moe = tom };
     }
 
     pub fn deinit(p: *Pipes) void {
         if (p.tensorops_moe) |*tp| tp.deinit();
         if (p.tensorops) |*tp| tp.deinit();
+        if (p.shared_gu_in_ids) |b| b.deinit();
+        if (p.shared_gu_routes) |b| b.deinit();
+        if (p.wo_a_routes) |b| b.deinit();
         if (p.fast) |*fp| fp.deinit();
         p.proj.deinit();
         p.gate_up.deinit();
@@ -174,6 +217,75 @@ fn chunkRows(k: usize, n: usize, rows: u32, scratch_bytes: usize) !u32 {
     return error.ScratchTooSmall;
 }
 
+/// Batched `wo_a` across all `groups` in ONE GPU dispatch (replaces 8 serial x3Proj launches).
+pub fn woABatched(p: *const Pipes, e: mtl.ComputeEncoder, desc: x3.View, groups: u32, kg: u32, ol: u32, in: Ref, out: Ref, rows: u32, scratch: Ref) !bool {
+    const fp = if (p.fast) |*f| f else return false;
+    const rbuf = p.wo_a_routes orelse return false;
+    if (rows == 0 or rows > 16 or groups == 0 or groups > max_groups) return false;
+    const total_rows = @as(usize, groups) * rows;
+    const need = try x3_fast.partialsOffset(kg, ol, total_rows);
+    if (need > scratch.buf.length() -| scratch.off) return false;
+    const r_off_u32: usize = max_groups * ((@as(usize, rows) - 1) * rows / 2);
+    const routes_v = x3.View{ .buffer = rbuf, .offset = r_off_u32 * 4 };
+    try x3_fast.encode.encodeBatched(fp, e, .{
+        .descriptors = desc,
+        .count = groups,
+        .k = kg,
+        .n = ol,
+    }, view(in), view(out), view(scratch), .{
+        .count = total_rows,
+        .x_stride = kg,
+        .y_stride = ol,
+        .routes = .{ .ids = routes_v, .repeat = 1 },
+    }, 1, .{ .force_moe128 = false });
+    return true;
+}
+
+/// Batched shared expert gate+up (w1+w3 in ONE GPU dispatch) + fused SwiGLU + act_quant.
+pub fn gateUpBatched(p: *const Pipes, e: mtl.ComputeEncoder, desc: x3.View, w1: Matrix, w3: Matrix, in: Ref, y: Ref, yq: Ref, rows: u32, limit: f32, scratch: Ref) !bool {
+    const fp = if (p.fast) |*f| f else return false;
+    const rbuf = p.shared_gu_routes orelse return false;
+    const ibuf = p.shared_gu_in_ids orelse return false;
+    if (rows == 0 or rows > 16 or w1.k != w3.k or w1.n != w3.n) return false;
+    const total_rows = @as(usize, 2) * rows;
+    const need = try x3_fast.partialsOffset(w1.k, w1.n, total_rows);
+    if (need > scratch.buf.length() -| scratch.off) return false;
+    const off_u32: usize = 2 * ((@as(usize, rows) - 1) * rows / 2);
+    const routes_v = x3.View{ .buffer = rbuf, .offset = off_u32 * 4 };
+    const in_ids_v = x3.View{ .buffer = ibuf, .offset = off_u32 * 4 };
+    const xv = view(in);
+    const yv = view(y);
+    const yqv = view(yq);
+    const sv = view(scratch);
+    const rs: x3.Rows = .{ .count = rows, .x_stride = w1.k, .y_stride = w1.n };
+    const ag = try x3.matrixArgs(w1, xv, yv, sv, rs);
+    const au = try x3.matrixArgs(w3, xv, yqv, sv, rs);
+    try x3_fast.encode.encodeBatched(fp, e, .{
+        .descriptors = desc,
+        .count = 2,
+        .k = w1.k,
+        .n = w1.n,
+    }, xv, yv, sv, .{
+        .count = total_rows,
+        .x_stride = w1.k,
+        .y_stride = w1.n,
+        .input_ids = in_ids_v,
+        .routes = .{ .ids = routes_v, .repeat = 1 },
+    }, 1, .{ .no_epilogue = true, .force_moe128 = false });
+    e.setPipeline(p.gate_up.swiglu);
+    const s_off = try x3_fast.sumsOffset(w1.k, total_rows);
+    const sums_g = x3.View{ .buffer = sv.buffer, .offset = sv.offset + s_off };
+    const sums_u = x3.View{ .buffer = sv.buffer, .offset = sv.offset + s_off + @as(usize, rows) * w1.n * 4 };
+    const views = [_]x3.View{ sums_g, sums_u, w1.svh, w3.svh, w1.bias orelse w1.svh, w3.bias orelse w3.svh, yv, yqv };
+    for (views, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
+    e.setValue(ag, 8);
+    e.setValue(au, 9);
+    e.setValue(limit, 10);
+    e.dispatchGroups(.{ .width = w1.n / 128, .height = rows }, .{ .width = 32 });
+    e.barrier();
+    return true;
+}
+
 /// x [rows][k] bf16 through `m` into y [rows][n] (bf16 or fp32); `scratch` holds one launch.
 pub fn proj(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref, rows: u32, f32_out: bool, scratch: Ref) !void {
     if (rows == 0) return;
@@ -181,6 +293,21 @@ pub fn proj(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref
         if (try x3_to.encodeDense(to, e, m, view(in), view(out), .{ .count = rows, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 })) return;
     }
     const ob: usize = if (f32_out) 4 else 2;
+    if (p.fast) |*fp| {
+        const avail = scratch.buf.length() -| scratch.off;
+        const per_row = m.k * 2 + m.n * 4 + 32;
+        const max_chunk_raw: usize = if (avail > x3_fast.moe_plan_bytes + 64) (avail - x3_fast.moe_plan_bytes - 64) / per_row else 0;
+        const max_chunk: u32 = @intCast(@min(@as(usize, 256), max_chunk_raw));
+        if (max_chunk > 0) {
+            var r: u32 = 0;
+            while (r < rows) : (r += max_chunk) {
+                const n = @min(max_chunk, rows - r);
+                const rs: x3.Rows = .{ .count = n, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 };
+                try x3_fast.encode.encodeDense(fp, e, m, view(at(in, r * m.k * 2)), view(at(out, r * m.n * ob)), view(scratch), rs, .{});
+            }
+            return;
+        }
+    }
     const step = try chunkRows(m.k, m.n, rows, scratch.buf.length() -| scratch.off);
     var r: u32 = 0;
     while (r < rows) : (r += step) {
@@ -203,9 +330,44 @@ pub fn gateUp(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in
             }
         }
     }
+    if (p.fast) |*fp| {
+        const avail = scratch.buf.length() -| scratch.off;
+        var r: u32 = 0;
+        while (r < rows) : (r += 16) {
+            const n = @min(@as(u32, 16), rows - r);
+            const rs: x3.Rows = .{ .count = n, .x_stride = w1.k, .y_stride = w1.n };
+            const yo = r * w1.n * 2;
+            const half = x3_fast.align16((try x3_fast.partialsOffset(w1.k, w1.n, n)) + x3_fast.moe_plan_bytes);
+            if (half * 2 <= avail) {
+                const xv = view(at(in, r * w1.k * 2));
+                const yv = view(at(y, yo));
+                const yqv = view(at(yq, yo));
+                const sg = view(scratch);
+                const su = view(at(scratch, half));
+                const ag = try x3.matrixArgs(w1, xv, yv, sg, rs);
+                const au = try x3.matrixArgs(w3, xv, yqv, su, rs);
+                try x3_fast.encode.encodeDense(fp, e, w1, xv, yv, sg, rs, .{ .no_epilogue = true });
+                try x3_fast.encode.encodeDense(fp, e, w3, xv, yqv, su, rs, .{ .no_epilogue = true });
+                e.setPipeline(p.gate_up.swiglu);
+                const s_off = try x3_fast.sumsOffset(w1.k, n);
+                const sums_g = x3.View{ .buffer = sg.buffer, .offset = sg.offset + s_off };
+                const sums_u = x3.View{ .buffer = su.buffer, .offset = su.offset + s_off };
+                const views = [_]x3.View{ sums_g, sums_u, w1.svh, w3.svh, w1.bias orelse w1.svh, w3.bias orelse w3.svh, yv, yqv };
+                for (views, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
+                e.setValue(ag, 8);
+                e.setValue(au, 9);
+                e.setValue(limit, 10);
+                e.dispatchGroups(.{ .width = w1.n / 128, .height = n }, .{ .width = 32 });
+                e.barrier();
+                continue;
+            }
+            try x3.gate_up.encode(&p.proj, &p.gate_up, e, w1, w3, view(at(in, r * w1.k * 2)), view(at(y, yo)), view(at(yq, yo)), view(scratch), rs, limit);
+        }
+        return;
+    }
     var r: u32 = 0;
-    while (r < rows) : (r += max_rows) {
-        const n = @min(max_rows, rows - r);
+    while (r < rows) : (r += 16) {
+        const n = @min(@as(u32, 16), rows - r);
         const rs: x3.Rows = .{ .count = n, .x_stride = w1.k, .y_stride = w1.n };
         const yo = r * w1.n * 2;
         try x3.gate_up.encode(&p.proj, &p.gate_up, e, w1, w3, view(at(in, r * w1.k * 2)), view(at(y, yo)), view(at(yq, yo)), view(scratch), rs, limit);

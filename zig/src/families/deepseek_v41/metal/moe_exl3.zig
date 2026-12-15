@@ -30,7 +30,9 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 .x_stride = c.hidden,
                 .bf16_w = 1,
             });
-            try lane.gateUp(p, e, m.m.shared[0], m.m.shared[2], s.hq2, s.sact, s.sactq, R, c.swiglu_limit, s.x3);
+            if (m.shared_gu_desc == null or !try lane.gateUpBatched(p, e, m.shared_gu_desc.?, m.m.shared[0], m.m.shared[2], s.hq2, s.sact, s.sactq, R, c.swiglu_limit, s.x3)) {
+                try lane.gateUp(p, e, m.m.shared[0], m.m.shared[2], s.hq2, s.sact, s.sactq, R, c.swiglu_limit, s.x3);
+            }
             if (fin) |mx| f.mixFinish(&x.p.fused, e, mx, R);
             g.route(sh.route, e, rt, R, sh.topk, c.routed_scale);
             e.barrier();

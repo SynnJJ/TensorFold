@@ -104,8 +104,10 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
     errdefer a.free(w.stages);
     var made: usize = 0;
     errdefer for (w.stages[0..made]) |*s| s.deinit();
+    var stage_cfg = c.*;
+    stage_cfg.format = .release_fp8;
     for (w.stages, 0..) |*s, i| {
-        s.* = try weights.load(a, io, device, pack, c, c.layers + @as(u32, @intCast(i)));
+        s.* = try weights.load(a, io, device, pack, &stage_cfg, c.layers + @as(u32, @intCast(i)));
         made = i + 1;
     }
     var l: weights.Loader = .{ .a = a, .pack = pack };
@@ -132,7 +134,7 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
     errdefer a.free(w.markov_head);
     w.conf = try readConf(a, io, pack, try std.fmt.bufPrint(&nb, "{s}.{s}", .{ bl, host.names.dspark_confidence }), c.hidden + c.dspark_markov_rank);
     errdefer if (w.conf) |v| a.free(v);
-    w.head = try dspark_head.load(a, io, device, pack, c);
+    w.head = if (c.format == .exl3) null else try dspark_head.load(a, io, device, pack, c);
     return w;
 }
 

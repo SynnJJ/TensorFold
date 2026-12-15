@@ -55,10 +55,10 @@ pub const Plan = extern struct {
     offsets: [max_experts + 1]u32,
     order: [max_slots]u32,
     flat: [max_tiles]Tile,
-    buckets: [5][max_tiles]Tile,
-    ind: [6][4]u32,
+    buckets: [6][max_tiles]Tile,
+    ind: [7][4]u32,
     total_tiles: u32,
-    bucket_tiles: [5]u32,
+    bucket_tiles: [6]u32,
 };
 
 pub const PlanArgs = extern struct { slots: u32, experts: u32, k: u32, n: u32 };
@@ -69,7 +69,7 @@ pub const CombineArgs = extern struct { rows: u32, n: u32, picks: u32, experts: 
 
 comptime {
     if (@sizeOf(Tile) != 16) @compileError("TfExl3ToMoeTile ABI moved");
-    if (@sizeOf(Plan) != 171132) @compileError("TfExl3ToMoePlan ABI moved");
+    if (@sizeOf(Plan) != 191120) @compileError("TfExl3ToMoePlan ABI moved");
     if (@sizeOf(PlanArgs) != 16 or @sizeOf(RotArgs) != 24) @compileError("MoE scalar ABI moved");
     if (@sizeOf(GemmArgs) != 12 or @sizeOf(SwigluArgs) != 20 or @sizeOf(CombineArgs) != 20) @compileError("MoE epilogue ABI moved");
 }
@@ -108,7 +108,7 @@ pub fn descriptorsSupported(desc: x3.View, count: u32) bool {
     if (desc.offset % @alignOf(x3.ExpertDescriptor) != 0 or desc.offset > len or bytes > len - desc.offset) return false;
     const list: [*]const x3.ExpertDescriptor = @ptrCast(@alignCast(desc.buffer.contents() + desc.offset));
     for (0..count) |i| switch (list[i].halves) {
-        4, 6, 8, 10, 12 => {},
+        4, 6, 7, 8, 10, 12 => {},
         else => return false,
     };
     return true;
@@ -118,7 +118,7 @@ pub const Pipelines = struct {
     lib: mtl.Library,
     plan: mtl.Pipeline,
     rot_in: mtl.Pipeline,
-    gemm: [5]mtl.Pipeline,
+    gemm: [6]mtl.Pipeline,
     swiglu_actq: mtl.Pipeline,
     combine: mtl.Pipeline,
     x_rot: mtl.Buffer,
@@ -140,10 +140,10 @@ pub const Pipelines = struct {
         errdefer plan.deinit();
         const rot_in = try mtl.Pipeline.init(device, lib, "tf_exl3_to_moe_rot_in", false);
         errdefer rot_in.deinit();
-        var gemm: [5]mtl.Pipeline = undefined;
+        var gemm: [6]mtl.Pipeline = undefined;
         var made: usize = 0;
         errdefer for (0..made) |i| gemm[i].deinit();
-        const names = [_][]const u8{ "h4", "h6", "h8", "h10", "h12" };
+        const names = [_][]const u8{ "h4", "h6", "h8", "h10", "h12", "h7" };
         var name: [64]u8 = undefined;
         for (names, 0..) |h, bi| {
             const kernel = try std.fmt.bufPrint(&name, "tf_exl3_to_moe_{s}_bm16", .{h});
@@ -222,12 +222,12 @@ fn encodeRot(p: *const Pipelines, e: mtl.ComputeEncoder, x: x3.View, descriptors
     e.setBuffer(order.buffer, order.offset, 3);
     e.setBuffer(p.x_rot, 0, 4);
     e.setValue(RotArgs{ .slots = 0, .picks = picks, .per_slot_x = per_slot_x, .k = k, .x_stride = x_stride }, 5);
-    e.dispatchIndirect(p.plan_buf, ind_off + 5 * 16, .{ .width = 128 });
+    e.dispatchIndirect(p.plan_buf, ind_off + 6 * 16, .{ .width = 128 });
     e.barrier();
 }
 
 fn encodeGemms(p: *const Pipelines, e: mtl.ComputeEncoder, descriptors: x3.View, y: x3.View, k: u32, n: u32) void {
-    for (0..5) |b| {
+    for (0..6) |b| {
         e.setPipeline(p.gemm[b]);
         e.setBuffer(descriptors.buffer, descriptors.offset, 0);
         const tiles = bucketView(p, b);

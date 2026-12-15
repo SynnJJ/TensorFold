@@ -230,6 +230,8 @@ TF_EXL3_TO_DENSE(tf_exl3_to_dense_h10_bm16, 10u, 16)
 TF_EXL3_TO_DENSE(tf_exl3_to_dense_h10_bm32, 10u, 32)
 TF_EXL3_TO_DENSE(tf_exl3_to_dense_h12_bm16, 12u, 16)
 TF_EXL3_TO_DENSE(tf_exl3_to_dense_h12_bm32, 12u, 32)
+TF_EXL3_TO_DENSE(tf_exl3_to_dense_h16_bm16, 16u, 16)
+TF_EXL3_TO_DENSE(tf_exl3_to_dense_h16_bm32, 16u, 32)
 
 #undef TF_EXL3_TO_DENSE
 #endif

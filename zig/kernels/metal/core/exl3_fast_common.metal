@@ -73,10 +73,16 @@ inline ushort tf_fast_state(uint c0, uint c1) {
 
 template <uint H, uint J>
 inline ushort tf_fast_state_h(uint c0, uint c1) {
-  constexpr uint bit = (H == 5u) ? ((J * 5u + (J & 1u)) >> 1u) : ((H >> 1u) * J);
+  constexpr uint bit = (H & 1u) ? ((J * H + (J & 1u)) >> 1u) : ((H >> 1u) * J);
   if (bit <= 16u) return ushort((c0 >> (16u - bit)) & 0xFFFFu);
   if (bit <= 31u) return ushort(((c0 << (bit - 16u)) | (c1 >> (48u - bit))) & 0xFFFFu);
   return ushort((c1 >> (48u - bit)) & 0xFFFFu);
+}
+
+template <uint H, uint J>
+inline ushort tf_fast_state_ex(uint c0, uint c1, uint w2) {
+  if (H == 16u && J == 7u) return ushort(w2 & 0xFFFFu);
+  return tf_fast_state_h<H, J>(c0, c1);
 }
 
 struct TfFastWalk {
@@ -120,10 +126,13 @@ inline void tf_fast_load_words(const device uchar* ptr, TfFastWalk walk,
 
 template <uint H>
 inline void tf_fast_funnel(uint w0, uint w1, uint w2, TfFastWalk walk, thread uint& c0, thread uint& c1) {
-  constexpr bool Two = (H <= 8u);
+  constexpr bool Two = (H <= 6u || H == 8u);
   if (H == 8u) {
     c0 = (w0 << 20u) | (w1 >> 12u);
     c1 = w1 << 20u;
+  } else if (H == 16u) {
+    c0 = (w0 << 24u) | (w1 >> 8u);
+    c1 = (w1 << 24u) | (w2 >> 8u);
   } else {
     c0 = (w0 << walk.bit) | ((w1 >> walk.shift) & walk.mask);
     c1 = Two ? (w1 << walk.bit) : ((w1 << walk.bit) | ((w2 >> walk.shift) & walk.mask));
@@ -160,6 +169,20 @@ inline void tf_fast_accum_multi(uint c0, uint c1, const device half* tab,
   { const float v = float(tf_fast_decode<Mul1>(tf_fast_state<S, 5>(c0, c1), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc1[r] = tf_fast_fma_step(float(xa[r].y), v, acc1[r]); }
   { const float v = float(tf_fast_decode<Mul1>(tf_fast_state<S, 6>(c0, c1), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc1[r] = tf_fast_fma_step(float(xb[r].x), v, acc1[r]); }
   { const float v = float(tf_fast_decode<Mul1>(tf_fast_state<S, 7>(c0, c1), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc1[r] = tf_fast_fma_step(float(xb[r].y), v, acc1[r]); }
+}
+
+template <uint H, uint R, bool Mul1>
+inline void tf_fast_accum_multi_ex(uint c0, uint c1, uint w2, const device half* tab,
+                                   const thread half2 (&xa)[R], const thread half2 (&xb)[R],
+                                   thread float (&acc0)[R], thread float (&acc1)[R]) {
+  { const float v = float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 0>(c0, c1, w2), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc0[r] = tf_fast_fma_step(float(xa[r].x), v, acc0[r]); }
+  { const float v = float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 1>(c0, c1, w2), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc0[r] = tf_fast_fma_step(float(xa[r].y), v, acc0[r]); }
+  { const float v = float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 2>(c0, c1, w2), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc0[r] = tf_fast_fma_step(float(xb[r].x), v, acc0[r]); }
+  { const float v = float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 3>(c0, c1, w2), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc0[r] = tf_fast_fma_step(float(xb[r].y), v, acc0[r]); }
+  { const float v = float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 4>(c0, c1, w2), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc1[r] = tf_fast_fma_step(float(xa[r].x), v, acc1[r]); }
+  { const float v = float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 5>(c0, c1, w2), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc1[r] = tf_fast_fma_step(float(xa[r].y), v, acc1[r]); }
+  { const float v = float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 6>(c0, c1, w2), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc1[r] = tf_fast_fma_step(float(xb[r].x), v, acc1[r]); }
+  { const float v = float(tf_fast_decode<Mul1>(tf_fast_state_ex<H, 7>(c0, c1, w2), tab)); TF_FAST_UNROLL for (uint r = 0; r < R; ++r) acc1[r] = tf_fast_fma_step(float(xb[r].y), v, acc1[r]); }
 }
 
 template <uint H, uint R>

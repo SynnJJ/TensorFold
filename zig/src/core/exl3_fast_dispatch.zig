@@ -61,6 +61,7 @@ pub fn fastHalvesIdx(halves: u32) ?usize {
         8 => 1,
         10 => 2,
         12 => 3,
+        16 => 4,
         else => null,
     };
 }
@@ -74,7 +75,7 @@ pub fn fastRowPick(rows: u32) RowPick {
         2 => .{ .idx = 1, .r = 2 },
         3, 4 => .{ .idx = 2, .r = 4 },
         5 => .{ .idx = 3, .r = 5 },
-        6 => .{ .idx = 4, .r = 6 },
+        6, 9, 10, 11, 12 => .{ .idx = 4, .r = 6 },
         else => .{ .idx = 2, .r = 4 },
     };
 }
