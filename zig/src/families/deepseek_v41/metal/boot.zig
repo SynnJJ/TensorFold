@@ -105,10 +105,6 @@ pub const Boot = struct {
         const slots: u32 = if (tail) 1 else o.slots;
         const blocks = try blocksOf(c.dspark_block);
         c.dspark_block = blocks.wide;
-        admission.checkDrafts(c, o.drafts) catch |err| {
-            std.log.err("dsv41 metal: DSpark drafts run on the release's FP8 blocks only; serve an EXL3 pack with --no-drafts", .{});
-            return err;
-        };
         const default_ctx: u64 = if (tail) 131072 else 262144;
         const max_ctx: u64 = if (tail) @min(host.stage_range.max_context, c.rope.max_positions) else c.rope.max_positions;
         const context: u32 = @intCast(@min(o.context orelse default_ctx, max_ctx));
@@ -131,6 +127,10 @@ pub const Boot = struct {
         errdefer b.p.deinit();
         var pack = if (o.bound) |bn| try host.pack.Pack.openBound(a, io, bn) else try host.pack.Pack.open(a, io, dir);
         defer pack.deinit();
+        admission.checkDrafts(c, o.drafts, &pack) catch |err| {
+            std.log.err("dsv41 metal: hybrid EXL3 requires native DSpark projections. Use --no-drafts for a trunk-only pack.", .{});
+            return err;
+        };
         b.w = try model_weights.Model.loadRange(a, io, b.device, b.queue, &pack, c, first_layer, b.device.maxWorkingSet());
         errdefer b.w.deinit();
         if (ps) |x| try fits(b.device, c, x, slots);

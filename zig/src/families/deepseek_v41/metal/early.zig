@@ -159,7 +159,7 @@ pub const Early = struct {
             B = @min(B, x.blockOf(g.slot));
             const keyed = if (g.sampling) |s| s.temperature > 0 else false;
             any_keyed = any_keyed or keyed;
-            const p = host.dspark.Params.ofScaled(g.sampling, 0, e.draft_temp_scale);
+            const p = host.dspark.Params.ofScaled(g.sampling, 0, g.draft_temp_scale orelse e.draft_temp_scale);
             gpu = gpu and x.drawsOnGpu(p);
             any_topk = any_topk or x.needsTopK(p);
             ch.slots[j] = .{ .slot = g.slot, .start = g.start, .rows = n, .r0 = total_rows, .taps = taps[j] };
@@ -205,7 +205,7 @@ pub const Early = struct {
             }
             const pos_base = g.start + 2;
             slot_descs[j] = .{ .r0 = cs.r0, .n = n, .block = B, .skew = @intFromBool(skew and j == 0), .pos_lo = @truncate(pos_base), .pos_hi = @truncate(pos_base >> 32) };
-            if (ch.gpu) x.mk.?.writeAsk(j, host.dspark.Params.ofScaled(g.sampling, 0, e.draft_temp_scale));
+            if (ch.gpu) x.mk.?.writeAsk(j, host.dspark.Params.ofScaled(g.sampling, 0, g.draft_temp_scale orelse e.draft_temp_scale));
             for (0..n) |acc| {
                 const m = all_plans[(j * R + acc) * slot_plan_ints ..][0..slot_plan_ints];
                 for (0..n) |r| {

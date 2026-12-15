@@ -94,14 +94,27 @@ test "published admission: actual config formats and default drafts predicate, w
     try t.expectEqual(@as(u32, 3), exl3.mtp_layers);
     try pipelines.check(&exl3);
     try pipelines.check(&fp8);
-    try t.expectError(error.DsparkOnExl3, admission.checkDrafts(&exl3, true));
-    try admission.checkDrafts(&exl3, false);
-    try admission.checkDrafts(&fp8, true);
+    var p = try pack(true);
+    defer p.deinit();
+    try t.expectError(error.DsparkOnExl3, admission.checkDrafts(&exl3, true, &p));
+    try admission.checkDrafts(&exl3, false, &p);
+    try admission.checkDrafts(&fp8, true, &p);
     var no_mtp = exl3;
     no_mtp.mtp_layers = 0;
-    try admission.checkDrafts(&no_mtp, true);
+    try admission.checkDrafts(&no_mtp, true, &p);
     try t.expectError(error.NoDspark, dspark_weights.load(t.allocator, t.io, undefined, undefined, &no_mtp));
-    try t.expectError(error.DsparkOnExl3, dspark_weights.load(t.allocator, t.io, undefined, undefined, &exl3));
+    try t.expectError(error.DsparkOnExl3, dspark_weights.load(t.allocator, t.io, undefined, &p, &exl3));
+    var native = try pack(false);
+    defer native.deinit();
+    const proj = (try host.projection.read(&native, query)).fp8_block;
+    for (0..exl3.mtp_layers) |i| {
+        const prefix = try std.fmt.allocPrint(p.arena.allocator(), "mtp.{d}.attn.wq_a", .{i});
+        try add(&p, prefix, "weight", proj.weight);
+        try add(&p, prefix, "scale", proj.scale);
+    }
+    try admission.checkDrafts(&exl3, true, &p);
+    (try tensor(&p, "mtp.1.attn.wq_a", "weight")).dtype = .bf16;
+    try t.expectError(error.DsparkOnExl3, admission.checkDrafts(&exl3, true, &p));
 }
 
 test "published admission: EXL3 groups keep real mixed widths instead of a four-bit fallback" {

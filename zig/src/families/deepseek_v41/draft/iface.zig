@@ -6,6 +6,7 @@ const sessions = @import("sessions");
 
 /// One slot's verify rows: row 0 the pending token at `start`; row r attends cache + `parents`, keyed at `draws[r]`.
 pub const Segment = struct {
+    draft_temp_scale: ?f64 = null,
     slot: u32,
     start: u64,
     tokens: []const u32,
