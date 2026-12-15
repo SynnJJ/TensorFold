@@ -102,6 +102,8 @@ pub const Metal = struct {
         if (opt.drafts) if (parts.dspark) |w| {
             m.dp = try dspark.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, .{ .slots = opt.slots, .candidates = @min(candidates, e.c.vocab), .gpu_chain = opt.gpu_chain, .markov_topk = opt.markov_topk, .narrow = opt.narrow });
             errdefer m.dp.?.deinit();
+            m.dp.?.probe = try @import("probe.zig").Probe.init(a, opt.slots, e.c.vocab, e.c.dspark_block);
+            if (m.dp.?.probe) |*p| m.t.probe = p;
             m.ad = .{ .x = m.dp.?, .t = m.t };
             if (opt.early) m.early = try early_.Early.init(a, m.dp.?);
             m.ad.early = m.early;

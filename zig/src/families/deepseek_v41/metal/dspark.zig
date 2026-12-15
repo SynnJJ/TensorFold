@@ -66,6 +66,7 @@ pub const Options = struct {
 
 /// The drafter's state and working buffers; the config, kernels, scratch, rope tables and heads are borrowed.
 pub const Pass = struct {
+    probe: ?@import("probe.zig").Probe = null,
     a: std.mem.Allocator,
     c: *const Config,
     p: *const pipelines.Pipelines,
@@ -168,6 +169,7 @@ pub const Pass = struct {
             x.queue.removeResidencySet(set);
             set.deinit();
         }
+        if (x.probe) |*p| p.deinit(x.a);
         x.undo.deinit();
         if (x.mk) |*m| m.deinit();
         for (x.rings) |r| r.deinit();
@@ -210,6 +212,9 @@ pub const Pass = struct {
 
     /// A new request on the slot: its context restarts at position 0.
     pub fn reset(x: *Pass, slot: u32) void {
+        if (x.probe) |*p| {
+            p.slots[slot].n = 0;
+        }
         if (slot < x.runs.len) x.runs[slot] = .{};
         x.adapt.reset(slot);
         x.undo.forget(slot);
@@ -486,6 +491,13 @@ pub const Pass = struct {
             if (o.drafts.len != B or o.conf.len != B) return error.BadOutput;
             @memcpy(o.drafts[0..n], drafts[j * n ..][0..n]);
             @memcpy(o.conf[0..n], conf[j * n ..][0..n]);
+            if (x.probe) |*p| {
+                p.slots[a.slot].n = 0;
+                if (!l.use_topk) {
+                    const v: usize = x.c.vocab;
+                    p.save(a, m.o.asks()[j], x.b.logitsOf(x.c, l.rows)[j * n * v ..][0 .. n * v], o.drafts[0..n], o.conf[0..n]);
+                }
+            }
             x.adapt.record(a.slot, l.n, x.opt.narrow, x.c.dspark_block, o.conf[0..n]);
             @memset(o.drafts[n..], o.drafts[n - 1]);
             @memset(o.conf[n..], 0);

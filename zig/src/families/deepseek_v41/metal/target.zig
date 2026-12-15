@@ -72,6 +72,7 @@ pub const Stats = struct { prompts: u64 = 0, prompt_rows: u64 = 0, hits: u64 = 0
 
 pub const Slot = @import("target_slot.zig").Slot;
 pub const Target = struct {
+    probe: ?*@import("probe.zig").Probe = null,
     a: Allocator,
     env: Env,
     opt: Options,
@@ -493,6 +494,7 @@ pub const Target = struct {
             s.whole = true;
             t.stats.windows += 1;
             t.stats.rows += n;
+            if (t.probe) |p| try p.observe(g, lg[r0 * V ..][0 .. n * V], out[0..n], V);
             try logprob.windowRows(lg, r0, V, g, out[0..n]);
             r0 += n;
         }

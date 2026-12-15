@@ -9,6 +9,7 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_AOT_TRACE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_GRAMMAR_TOKENIZER", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_ACCEPT_LOG", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+            .{ .name = "TF_DSV41_OVERLAP_LOG", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_PHASES_OUT", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_PREPARED", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_PROFILE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
