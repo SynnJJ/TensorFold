@@ -3,6 +3,7 @@ const std = @import("std");
 const M = @import("limits.zig").MetalLaunch;
 
 pub const records = [_]M{
+    .{ .name = "dsv41 dspark reject tf_dsv41_reject", .threads = 1024, .tg_memory = 512, .reserved = 1024 },
     .{ .name = "dsv41 dspark attn tf_dsv41_attn_dspark_bf16", .threads = 512, .tg_memory = 4096, .reserved = 512 },
     .{ .name = "dsv41 dspark markov hid tf_dsv41_markov_hid", .threads = 1024, .tg_memory = 128, .reserved = 1024 },
     .{ .name = "dsv41 dspark markov z 1 tf_dsv41_markov_z_1", .threads = 256, .tg_memory = 896, .reserved = 256 },

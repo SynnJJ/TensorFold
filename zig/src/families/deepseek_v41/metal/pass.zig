@@ -40,6 +40,7 @@ pub const Pass = struct {
     fn queueChain(ctx: *anyopaque, group: []const iface.Segment, logits: mtl.Buffer, off: usize, taps: []const mtl.Buffer) void {
         const p = self(ctx);
         for (group) |g| p.x.note(g.slot, @intCast(g.tokens.len));
+        if (p.x.reject) |*r| r.queue(p.x.queue, group, logits, off);
         if (p.early) |e| e.queue(group, logits, off, taps);
     }
 

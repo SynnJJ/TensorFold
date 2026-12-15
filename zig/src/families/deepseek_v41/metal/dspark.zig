@@ -66,6 +66,7 @@ pub const Options = struct {
 
 /// The drafter's state and working buffers; the config, kernels, scratch, rope tables and heads are borrowed.
 pub const Pass = struct {
+    reject: ?@import("reject.zig").Reject = null,
     probe: ?@import("probe.zig").Probe = null,
     a: std.mem.Allocator,
     c: *const Config,
@@ -169,6 +170,7 @@ pub const Pass = struct {
             x.queue.removeResidencySet(set);
             set.deinit();
         }
+        if (x.reject) |*r| r.deinit(x.a);
         if (x.probe) |*p| p.deinit(x.a);
         x.undo.deinit();
         if (x.mk) |*m| m.deinit();
@@ -212,6 +214,9 @@ pub const Pass = struct {
 
     /// A new request on the slot: its context restarts at position 0.
     pub fn reset(x: *Pass, slot: u32) void {
+        if (x.reject) |*r| {
+            r.slots[slot].args.n = 0;
+        }
         if (x.probe) |*p| {
             p.slots[slot].n = 0;
         }
@@ -377,7 +382,10 @@ pub const Pass = struct {
             any_topk = any_topk or x.needsTopK(a.params);
         }
         l.use_topk = l.gpu and x.mk != null and x.mk.?.topk > 0 and any_topk;
-        if (l.gpu) for (asks, 0..) |a, j| x.mk.?.writeAsk(j, a.params);
+        if (l.gpu) for (asks, 0..) |a, j| {
+            x.mk.?.writeAsk(j, a.params);
+            if (x.reject != null and !l.use_topk and a.params.sampled) x.mk.?.o.asks()[j].pad = 1;
+        };
         if (x.hasQueued()) {
             const pool = mtl.objc.Pool.push();
             defer pool.pop();
@@ -491,6 +499,11 @@ pub const Pass = struct {
             if (o.drafts.len != B or o.conf.len != B) return error.BadOutput;
             @memcpy(o.drafts[0..n], drafts[j * n ..][0..n]);
             @memcpy(o.conf[0..n], conf[j * n ..][0..n]);
+            if (x.reject) |*r| {
+                const v: usize = x.c.vocab;
+                r.slots[a.slot].args.n = 0;
+                if (!l.use_topk) r.save(a, m.o.asks()[j], x.b.logitsOf(x.c, l.rows)[j * n * v ..][0 .. n * v], o.drafts[0..n]);
+            }
             if (x.probe) |*p| {
                 p.slots[a.slot].n = 0;
                 if (!l.use_topk) {

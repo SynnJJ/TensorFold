@@ -72,6 +72,7 @@ pub const Stats = struct { prompts: u64 = 0, prompt_rows: u64 = 0, hits: u64 = 0
 
 pub const Slot = @import("target_slot.zig").Slot;
 pub const Target = struct {
+    reject: ?*@import("reject.zig").Reject = null,
     probe: ?*@import("probe.zig").Probe = null,
     a: Allocator,
     env: Env,
@@ -482,7 +483,8 @@ pub const Target = struct {
             const s = &t.slots[g.slot];
             const n = g.tokens.len;
             const keyed = if (g.sampling) |smp| smp.temperature > 0 and n > 1 else false;
-            if (keyed) try picks.keyed(lg[r0 * V ..][0 .. n * V], g.draws, g.sampling.?, t.pick_vals, t.pick_ids, out[0..n]) else {
+            const sampled_gpu = if (t.reject) |r| try r.collect(g, out[0..n]) else false;
+            if (sampled_gpu) {} else if (keyed) try picks.keyed(lg[r0 * V ..][0 .. n * V], g.draws, g.sampling.?, t.pick_vals, t.pick_ids, out[0..n]) else {
                 for (0..n) |r| out[r] = try pick.choose(t, lg[(r0 + r) * V ..][0..V], g.draws[r], g.sampling);
             }
             s.base = g.start;

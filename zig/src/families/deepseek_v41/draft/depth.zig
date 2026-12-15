@@ -25,6 +25,7 @@ pub const Settings = struct {
     code_accept: bool = false, // TF_DSV41_CODE_ACCEPT: expand high-acceptance short-context chains
     context_bucket: u64 = 2048, // TF_DSV41_GRAPH_BUCKET; short contexts only use its linear buckets
     plain_streams: usize = 0, // TF_DSV41_DRAFT_PLAIN_STREAMS: a round with this many active streams or more decodes plain; 0 = off
+    causal: bool = false,
     sampled_cal: bool = false, // TF_DSV41_SAMPLED_CAL: separate greedy (T=0) and sampled (T>0) calibration
     forespark: bool = false, // TF_DSV41_FORESPARK: bucket-aware work-conserving fractional joint allocator
     hybrid: hybrid_spark.Settings = .{}, // TF_DSV41_HYBRID_SPARK: opt-in 32/64-row post-MTP copy tail
@@ -42,6 +43,22 @@ pub fn expectedTokens(qs: []const f64, out: []f64) void {
     }
 }
 
+/// A prefix decision must not examine confidence conditioned on the token being admitted.
+pub fn causalK(qs: []const f64, verify: []const f64, rate_now: f64, least_k: usize) usize {
+    var run: f64 = 1;
+    for (qs, 0..) |q, i| {
+        if (i + 1 >= verify.len) return i;
+        run *= q;
+        if (i >= least_k and run <= rate_now * (verify[i + 1] - verify[i])) return i;
+    }
+    return qs.len;
+}
+test "causal depth ignores continuation-dependent evidence beyond the first stop" {
+    const v = [_]f64{ 1, 3, 3.01 };
+    try std.testing.expectEqual(@as(usize, 0), causalK(&.{ 0.7, 1 }, &v, 0.4, 0));
+    try std.testing.expectEqual(@as(usize, 0), causalK(&.{ 0.7, 0 }, &v, 0.4, 0));
+    try std.testing.expectEqual(@as(usize, 2), causalK(&.{ 0.9, 1 }, &v, 0.4, 0));
+}
 pub const Best = struct { k: usize, surplus: f64 };
 
 /// The k from `least` to len(qs) (bounded by the table) maximizing E(k) - rate verify[k]; ties to the smaller k.
@@ -207,7 +224,7 @@ pub const Depth = struct {
             for (conf[0..top], qs[0..top], 0..) |p, *q, j| q.* = cal.q(j, p);
             const lo = d.least(alone, first);
             const r = try d.rate(slot);
-            k = @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
+            k = if (d.set.causal and is_sampled) causalK(qs[0..top], d.costs.verify, r, @max(1, lo)) else @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
             st.q1 = qs[0];
             if (k == 0) st.first = .{ .token = first.?, .p = conf[0] };
         }
@@ -312,7 +329,7 @@ pub const Depth = struct {
     pub fn chooseJoint(d: *Depth, asks: []const Ask, others: u64, other_windows: usize, alone_in: ?bool, ks: []usize) !void {
         d.close();
         const alone = (alone_in orelse (asks.len == 1 and other_windows == 0)) and asks.len == 1 and other_windows == 0;
-        if (d.set.joint == 0 or d.set.mode == .static or alone or asks.len + other_windows <= 1) {
+        if (d.set.causal or d.set.joint == 0 or d.set.mode == .static or alone or asks.len + other_windows <= 1) {
             for (asks, ks) |a, *k| k.* = try d.chooseFor(a.slot, a.conf, a.most, alone, a.first, a.sampled);
             // Exact-row single windows have no paid padding to spend.
             return;

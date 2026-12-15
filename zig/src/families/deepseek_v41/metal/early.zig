@@ -206,6 +206,7 @@ pub const Early = struct {
             const pos_base = g.start + 2;
             slot_descs[j] = .{ .r0 = cs.r0, .n = n, .block = B, .skew = @intFromBool(skew and j == 0), .pos_lo = @truncate(pos_base), .pos_hi = @truncate(pos_base >> 32) };
             if (ch.gpu) x.mk.?.writeAsk(j, host.dspark.Params.ofScaled(g.sampling, 0, g.draft_temp_scale orelse e.draft_temp_scale));
+            if (ch.gpu and x.reject != null and !ch.use_topk and x.mk.?.o.asks()[j].sampled != 0) x.mk.?.o.asks()[j].pad = 1;
             for (0..n) |acc| {
                 const m = all_plans[(j * R + acc) * slot_plan_ints ..][0..slot_plan_ints];
                 for (0..n) |r| {
@@ -240,13 +241,14 @@ pub const Early = struct {
             }
         }
         const ce = cb.compute(.concurrent);
-        e.picks.encodeRows(ce, .{ .buf = logits, .off = logits_off }, .{ .buf = e.state, .off = picks_at }, .{ .buf = e.state, .off = rows_at }, total_rows, x.c.vocab);
+        const rg = x.reject != null and x.reject.?.cb != null;
+        if (!rg) e.picks.encodeRows(ce, .{ .buf = logits, .off = logits_off }, .{ .buf = e.state, .off = picks_at }, .{ .buf = e.state, .off = rows_at }, total_rows, x.c.vocab);
         ce.barrier();
         ce.setPipeline(e.picks.accept_multi);
         ce.setValue([5]u32{ G, @intFromBool(ch.gpu), @sizeOf(mkv.Ask), @offsetOf(mkv.Ask, "pos0"), Plan.asks }, 0);
         ce.setBuffer(e.state, slots_at, 1);
         ce.setBuffer(e.state, tokens_at, 2);
-        ce.setBuffer(e.state, picks_at, 3);
+        if (rg) ce.setBuffer(x.reject.?.picks, 0, 3) else ce.setBuffer(e.state, picks_at, 3);
         ce.setBuffer(e.plans, 0, 4);
         ce.setBuffer(x.plan.buf, 0, 5);
         ce.setBuffer(x.b.ids.buf, x.b.ids.off, 6);

@@ -57,6 +57,7 @@ pub const early = @embedFile("early.metal");
 /// DeepSeek-V4.1 behind-the-verify filtered picks (top_k/top_p/min_p) and multi-slot acceptance.
 pub const early_filtered = @embedFile("early_filtered.metal");
 /// DeepSeek-V4.1's DSpark GPU Markov chain: shared-w2 multi-ask full-vocab and top-K single-TG resident chain.
+pub const reject = @embedFile("reject.metal");
 pub const markov = @embedFile("markov.metal") ++ "\n" ++ @embedFile("markov_topk.metal");
 /// DeepSeek-V4.1's keyed draws on the GPU (the host sampler's keys and Gumbel noise), prepended to early and markov.
 pub const keyed = @embedFile("keyed.metal");

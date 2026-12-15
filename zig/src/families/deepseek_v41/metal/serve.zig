@@ -104,6 +104,11 @@ pub const Metal = struct {
             errdefer m.dp.?.deinit();
             m.dp.?.probe = try @import("probe.zig").Probe.init(a, opt.slots, e.c.vocab, e.c.dspark_block);
             if (m.dp.?.probe) |*p| m.t.probe = p;
+            if (try @import("sys").environment.read(bool, "TF_DSV41_REJECT_SAMPLE", false)) {
+                if (m.dp.?.probe != null or m.dp.?.mk == null or parts.front != null) return error.InvalidRejectSettings;
+                m.dp.?.reject = try @import("reject.zig").Reject.init(a, e.device, opt.slots, e.c.vocab, e.c.dspark_block);
+                m.t.reject = &m.dp.?.reject.?;
+            }
             m.ad = .{ .x = m.dp.?, .t = m.t };
             if (opt.early) m.early = try early_.Early.init(a, m.dp.?);
             m.ad.early = m.early;

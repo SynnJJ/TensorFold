@@ -83,7 +83,7 @@ inline void tf_mk_vals(device const ushort* t, ulong row, uint rank, uint col, t
 // Full-vocab GPU Markov mode (topk == 0): shares each w2[v] load across up to 4 asks.
 template <uint PER>
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_markov_z(
-    constant TfMarkovArgs& a [[buffer(0)]], device const float* logits [[buffer(1)]],
+    constant TfMarkovArgs& a [[buffer(0)]], device float* logits [[buffer(1)]],
     device const ushort* w1 [[buffer(2)]], device const ushort* w2 [[buffer(3)]], device const uint* ids [[buffer(4)]],
     device const uint* drafts [[buffer(5)]], device float* part_s [[buffer(6)]], device float* part_z [[buffer(7)]],
     device uint* part_id [[buffer(8)]], device const TfMarkovAsk* asks [[buffer(9)]],
@@ -105,11 +105,11 @@ template <uint PER>
   if (nj == 1u) {
     const uint j = j0;
     const TfMarkovAsk k = asks[j];
-    const ulong base = tf_key_base(k.seed, k.pos0 + a.step);
+    const ulong base = tf_key_base(k.pad ? tf_key_mix(k.seed ^ (0x78b298d41a4a7700ul + ulong(a.step))) : k.seed, k.pos0 + a.step);
     const uint prev = tf_mk_prev(a, ids, drafts, j);
     float e[N];
     tf_mk_vals<N>(w1, prev, RANK, sub * N, e);
-    device const float* row = logits + ulong(j * a.rows + a.step) * a.vocab;
+    device float* row = logits + ulong(j * a.rows + a.step) * a.vocab;
     float bs = -INFINITY, bz = -INFINITY;
     uint bi = TF_MK_NONE;
     for (uint v0 = 4u * (tg.x * nsg + sg); v0 < a.vocab; v0 += stride) {
@@ -122,6 +122,7 @@ template <uint PER>
       for (ushort m = 1; m < 8; m <<= 1) s += simd_shuffle_xor(s, m);
       if (sub == 0u && live) {
         const float z = row[v] + s;
+        if(k.pad) row[v]=z;
         tf_key_beats(bs, bz, bi, k.sampled != 0u ? z / k.t + tf_key_gumbel(tf_key_mix(base ^ ulong(v))) : z, z, v);
       }
     }
@@ -148,7 +149,7 @@ template <uint PER>
   for (uint q = 0; q < nj; ++q) {
     const uint j = j0 + q;
     ks[q] = asks[j];
-    bases[q] = tf_key_base(ks[q].seed, ks[q].pos0 + a.step);
+    bases[q] = tf_key_base(ks[q].pad ? tf_key_mix(ks[q].seed ^ (0x78b298d41a4a7700ul + ulong(a.step))) : ks[q].seed, ks[q].pos0 + a.step);
     const uint prev = tf_mk_prev(a, ids, drafts, j);
     if (tid < RANK) te[q][tid] = tf_mk_bf16(w1[ulong(prev) * RANK + tid]);
   }
@@ -167,7 +168,9 @@ template <uint PER>
       for (uint i = 0; i < N; ++i) s = fma(te[q][sub * N + i], h[i], s);
       for (ushort m = 1; m < 8; m <<= 1) s += simd_shuffle_xor(s, m);
       if (sub == 0u && live) {
-        const float z = logits[ulong((j0 + q) * a.rows + a.step) * a.vocab + v] + s;
+        const ulong ix = ulong((j0 + q) * a.rows + a.step) * a.vocab + v;
+        const float z = logits[ix] + s;
+        if(ks[q].pad) logits[ix]=z;
         tf_key_beats(bs[q], bz[q], bi[q],
                      ks[q].sampled != 0u ? z / ks[q].t + tf_key_gumbel(tf_key_mix(bases[q] ^ ulong(v))) : z, z, v);
       }

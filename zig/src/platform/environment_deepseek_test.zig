@@ -127,6 +127,8 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
         .{ "TF_DSV41_DRAFT_SKIP", "1" },
         .{ "TF_DSV41_FORESPARK", "1" },
         .{ "TF_DSV41_SAMPLED_CAL", "1" },
+        .{ "TF_DSV41_REJECT_SAMPLE", "1" },
+        .{ "TF_DSV41_OVERLAP_LOG", "trace.bin" },
         .{ "TF_DSV41_DRAFT_TEMP_SCALE", "0.7" },
         .{ "TF_DSV41_DRAFT_TEMP_ADAPT", "1" },
         .{ "TF_DSV41_HYBRID_SPARK", "1" },
@@ -189,7 +191,7 @@ test "DeepSeek runtime: legacy aliases, sets, case and pair grammar retain accep
     try t.expectEqual(@as(?[2]u32, .{ 7, 1024 }), try e.pair("TF_DSV41_PF_DENSE_CFG", " 7, 1024 "));
     for ([_][]const u8{ "8", "0,0", "0,1025", "0,1,2", "bad" }) |raw|
         try t.expectError(error.InvalidEnvironment, e.pair("TF_DSV41_PF_DENSE_CFG", raw));
-    for ([_][]const u8{ "CODE_ACCEPT", "DRAFT_SKIP", "SAMPLED_CAL", "HYBRID_SPARK", "C1_CONCAVE_COPY", "COPY_LOGISTIC", "HYBRID_CONTAINS", "SPEC_DRAFT", "SPEC_NUCLEUS" }) |suffix| {
+    for ([_][]const u8{ "CODE_ACCEPT", "DRAFT_SKIP", "SAMPLED_CAL", "REJECT_SAMPLE", "HYBRID_SPARK", "C1_CONCAVE_COPY", "COPY_LOGISTIC", "HYBRID_CONTAINS", "SPEC_DRAFT", "SPEC_NUCLEUS" }) |suffix| {
         var buf: [64]u8 = undefined;
         const name = try std.fmt.bufPrintSentinel(&buf, "TF_DSV41_{s}", .{suffix}, 0);
         try t.expect(try e.value(bool, name, "TRUE", false));
