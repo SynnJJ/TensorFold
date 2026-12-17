@@ -65,6 +65,7 @@ pub const Pipelines = struct {
     gate_plan_dspark: ?mtl.Pipeline = null,
     gate_plan_256: ?mtl.Pipeline,
     topk512: mtl.Pipeline,
+    topk512_split: glue.SplitTop,
     cand: mtl.Pipeline,
     cand_segs: mtl.Pipeline,
     xmma: xmma.Pipelines,
@@ -123,8 +124,12 @@ pub const Pipelines = struct {
         errdefer if (p.gate_plan_dspark) |gp| gp.deinit();
         p.gate_plan_256 = if (c.experts <= 512) try routeAt(a, device, c.experts, c.topk, "tf_dsv41_route_gate_plan_256") else null;
         errdefer if (p.gate_plan_256) |r| r.deinit();
-        p.topk512 = try one(device, sources.dsv41.topk512, "tf_topk512");
+        const top_lib = try mtl.Library.fromSource(device, sources.dsv41.topk512, mtl.CompileOptions.mlx());
+        defer top_lib.deinit();
+        p.topk512 = try mtl.Pipeline.init(device, top_lib, "tf_topk512", false);
         errdefer p.topk512.deinit();
+        p.topk512_split = try glue.SplitTop.load(device, top_lib);
+        errdefer p.topk512_split.deinit();
         p.cand = try cand.load(device);
         errdefer p.cand.deinit();
         p.cand_segs = try cand.loadSegs(device);
@@ -161,6 +166,7 @@ pub const Pipelines = struct {
         p.gate_plan.deinit();
         if (p.gate_plan_dspark) |gp| gp.deinit();
         if (p.gate_plan_256) |r| r.deinit();
+        p.topk512_split.deinit();
         p.topk512.deinit();
         p.cand.deinit();
         p.cand_segs.deinit();

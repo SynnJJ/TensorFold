@@ -113,6 +113,12 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
         .link_libc = true,
         .imports = &.{ .{ .name = "dsv41_metal", .module = p.pkg }, .{ .name = "metal", .module = metal }, .{ .name = "dsv41", .module = p.host } },
     });
+    const top_decode = b.addRunArtifact(b.addTest(.{ .root_module = tests, .filters = &.{"dsv41 split top-512"} }));
+    top_decode.has_side_effects = true;
+    b.step("test-dsv41-topk-decode", "DeepSeek-V4.1 Metal: split decode top-512 parity").dependOn(&top_decode.step);
+    const fp8_decode = b.addRunArtifact(b.addTest(.{ .root_module = tests, .filters = &.{"FP8 decode rows 1-8"} }));
+    fp8_decode.has_side_effects = true;
+    b.step("test-dsv41-fp8-decode", "DeepSeek-V4.1 Metal: FP8 decode parity with single-row projections").dependOn(&fp8_decode.step);
     // the package's own checks run with the default test step; its device suites run from their named steps
     const pkg_run = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg }));
     test_step.dependOn(&pkg_run.step);

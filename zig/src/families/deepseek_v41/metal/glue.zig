@@ -201,6 +201,45 @@ pub fn topk512(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, scores: Ref, visible: 
     e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(1024, 1, 1));
 }
 
+/// Decode only. The prompt path already has enough independent rows.
+pub const SplitTop = struct {
+    p: [4]mtl.Pipeline,
+
+    pub fn load(device: mtl.Device, lib: mtl.Library) !SplitTop {
+        var result: SplitTop = undefined;
+        var made: usize = 0;
+        errdefer for (result.p[0..made]) |pipe| pipe.deinit();
+        for ([_][:0]const u8{ "tf_top_hist", "tf_top_cut", "tf_top_compact", "tf_top_finish" }, 0..) |name, i| {
+            result.p[i] = try mtl.Pipeline.init(device, lib, name, false);
+            made += 1;
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *const SplitTop) void {
+        for (self.p) |pipe| pipe.deinit();
+    }
+
+    /// Reuse candidate scratch after its mask is complete. Each full 4096
+    /// scores owns 512 u32s. The final chunk absorbs up to 4095 extra keys.
+    /// The temporary offsets (one per chunk) fit in the 512 output slots.
+    pub fn encode(self: *const SplitTop, fallback: mtl.Pipeline, e: mtl.ComputeEncoder, scores: Ref, visible: Ref, selected: Ref, scratch: Ref, rows: u32, width: u32) void {
+        if (width < 32768 or width > 1048576) return topk512(fallback, e, scores, visible, selected, rows, width);
+        const chunks = width / 4096;
+        for (self.p, 0..) |pipe, i| {
+            if (i != 0) e.barrier();
+            e.setPipeline(pipe);
+            e.setValue([2]u32{ width, chunks }, 0);
+            e.setBuffer(scores.buf, scores.off, 1);
+            e.setBuffer(visible.buf, visible.off, 2);
+            e.setBuffer(selected.buf, selected.off, 3);
+            e.setBuffer(scratch.buf, scratch.off, 4);
+            const groups = if (i % 2 == 0) mtl.Size.of(chunks, rows, 1) else mtl.Size.of(rows, 1, 1);
+            e.dispatchGroups(groups, mtl.Size.of(1024, 1, 1));
+        }
+    }
+};
+
 test "embed refuses a table with no columns or no rows, and takes every table with both" {
     try std.testing.expectError(error.BadEmbedShape, checkEmbed(0, 300));
     try std.testing.expectError(error.BadEmbedShape, checkEmbed(5120, 0));

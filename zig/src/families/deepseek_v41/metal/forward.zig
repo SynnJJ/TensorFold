@@ -183,7 +183,8 @@ fn engram(x: *const Ctx, e: mtl.ComputeEncoder, b: *const Bufs, l: *const weight
     const p = &x.p.engram;
     const call = engramCall(x.c, x.rows);
     // an EXL3 pack's wkv is a trellis group, the release's an FP8 projection
-    const x3: ?weights.X3Matrix = if (l.x3) |*m| m.m.engram_wkv orelse return error.EngramWeightsMissing else null;
+    // a mixed pack's wkv runs from the release's FP8 projection, as the release's does
+    const x3: ?weights.X3Matrix = if (l.fp8_dense) null else if (l.x3) |*m| m.m.engram_wkv orelse return error.EngramWeightsMissing else null;
     if (x3 != null and (w.wkv.n != 0 or w.wkv.k != 0)) return error.BadEngramShape;
     const kn = if (x3) |v| [2]usize{ v.k, v.n } else [2]usize{ w.wkv.k, w.wkv.n };
     if (kn[0] != call.cols * eng.head or kn[1] != call.n) return error.BadEngramShape;

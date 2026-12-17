@@ -52,6 +52,12 @@ pub fn tileRows(rows: u32) u32 {
 /// Computes `y[row][col] = dot(x[row], w[col])` (bf16 `x`, bf16 or f16 `w`, fp32 `y`) with a trailing barrier.
 pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, d: Args) void {
     if (d.rows == 0 or d.n == 0) return;
+    encodeNoBarrier(p, e, x, w, y, d);
+    e.barrier();
+}
+
+/// Issue the router alongside independent shared projections. Synchronize before route selection.
+pub fn encodeNoBarrier(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, d: Args) void {
     const rt = tileRows(d.rows);
     e.setPipeline(switch (rt) {
         1 => p.r1,
@@ -63,7 +69,6 @@ pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref
     e.setBuffer(y.buf, y.off, 2);
     e.setValue(d, 3);
     e.dispatchGroups(.{ .width = (d.n + 3) / 4, .height = (d.rows + rt - 1) / rt }, .{ .width = 128 });
-    e.barrier();
 }
 
 test "gate_fast tile selection covers 1, 2 and multi-row decode" {

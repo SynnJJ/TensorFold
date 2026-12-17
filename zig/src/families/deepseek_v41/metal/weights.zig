@@ -93,6 +93,8 @@ pub const Layer = struct {
     engram: ?Engram = null,
     /// an EXL3 pack's trellises, read in place of the FP8 fields above (left empty); null for the release's format
     x3: ?x3w.Layer = null,
+    /// a mixed pack: the dense linears run from the FP8 and bf16 fields above, only the routed experts from `x3`
+    fp8_dense: bool = false,
 
     /// the arena, then each mapped shard buffer a tensor of this layer lives in
     back: [max_backing]mtl.Buffer = undefined,
@@ -274,32 +276,73 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
     return loadFrom(a, io, device, pack, c, layer, null);
 }
 
-/// The release's FP8 projections and MXFP4 experts of a layer: queued in `l`, filled into `w`'s arena and table.
-fn loadFp8(w: *Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.Device, block: []const u8, c: *const Config, layer: u32) !void {
-    const ex = c.expertsOf(layer);
+/// A layer's dense linears in the release's own format (FP8 blocks, bf16 compressor and indexer key), queued.
+pub const DensePlaces = struct {
+    wq_a: Fp8Place,
+    wkv: Fp8Place,
+    wq_b: Fp8Place,
+    wo_a: Fp8Place,
+    wo_b: Fp8Place,
+    comp_wkv: ?Place = null,
+    comp_wgate: ?Place = null,
+    ix_wk: ?Place = null,
+    ix_wq_b: ?Fp8Place = null,
+    shared: [3]Fp8Place,
+    eng_wkv: ?Fp8Place = null,
+};
+
+/// Whether an EXL3 pack also stores block `block`'s dense linears in the release's format (a mixed pack).
+pub fn hasReleaseDense(pack: *const Pack, block: []const u8) bool {
+    var buf: [96]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "{s}.attn.wq_a.weight", .{block}) catch return false;
+    return pack.has(name);
+}
+
+/// Queues the release's dense linears of a layer in `l` (the release loader's and a mixed pack's shared half).
+pub fn queueDense(l: *Loader, block: []const u8, c: *const Config, layer: u32) !DensePlaces {
     const per_group_k = c.heads / c.o_groups * c.head_dim;
-    const wq_a = try l.fp8(block, "attn.wq_a", c.hidden, c.q_lora);
-    const wkv = try l.fp8(block, "attn.wkv", c.hidden, c.head_dim);
-    const wq_b = try l.fp8(block, "attn.wq_b", c.q_lora, c.heads * c.head_dim);
-    const wo_a = try l.fp8(block, "attn.wo_a", per_group_k, c.o_groups * c.o_lora);
-    const wo_b = try l.fp8(block, "attn.wo_b", c.o_groups * c.o_lora, c.hidden);
-    var comp_wkv: ?Place = null;
-    var comp_wgate: ?Place = null;
-    var ix_wk: ?Place = null;
-    var ix_wq_b: ?Fp8Place = null;
+    var d: DensePlaces = .{
+        .wq_a = try l.fp8(block, "attn.wq_a", c.hidden, c.q_lora),
+        .wkv = try l.fp8(block, "attn.wkv", c.hidden, c.head_dim),
+        .wq_b = try l.fp8(block, "attn.wq_b", c.q_lora, c.heads * c.head_dim),
+        .wo_a = try l.fp8(block, "attn.wo_a", per_group_k, c.o_groups * c.o_lora),
+        .wo_b = try l.fp8(block, "attn.wo_b", c.o_groups * c.o_lora, c.hidden),
+        .shared = undefined,
+    };
     if (c.isKvSource(layer)) {
-        comp_wkv = try l.half(block, "attn.compressor.wkv", c.hidden, c.head_dim);
-        if (c.compressRatio(layer) > 1) comp_wgate = try l.half(block, "attn.compressor.wgate", c.hidden, c.head_dim);
-        ix_wk = try l.half(block, "attn.indexer.wk", c.head_dim, c.index_dim);
+        d.comp_wkv = try l.half(block, "attn.compressor.wkv", c.hidden, c.head_dim);
+        if (c.compressRatio(layer) > 1) d.comp_wgate = try l.half(block, "attn.compressor.wgate", c.hidden, c.head_dim);
+        d.ix_wk = try l.half(block, "attn.indexer.wk", c.head_dim, c.index_dim);
     }
-    if (c.isIndexSource(layer)) ix_wq_b = try l.fp8(block, "attn.indexer.wq_b", c.q_lora, c.index_heads * c.index_dim);
-    const shared = [3]Fp8Place{
+    if (c.isIndexSource(layer)) d.ix_wq_b = try l.fp8(block, "attn.indexer.wq_b", c.q_lora, c.index_heads * c.index_dim);
+    d.shared = .{
         try l.fp8(block, "ffn.shared_experts.w1", c.hidden, c.expert_width),
         try l.fp8(block, "ffn.shared_experts.w2", c.expert_width, c.hidden),
         try l.fp8(block, "ffn.shared_experts.w3", c.hidden, c.expert_width),
     };
-    var eng_wkv: ?Fp8Place = null;
-    if (c.isEngram(layer)) eng_wkv = try l.fp8(block, "engram.wkv", c.hashCols() * c.engram_head_dim, (c.hc_mult + 1) * c.hidden);
+    if (c.isEngram(layer)) d.eng_wkv = try l.fp8(block, "engram.wkv", c.hashCols() * c.engram_head_dim, (c.hc_mult + 1) * c.hidden);
+    return d;
+}
+
+/// After the fill: the queued dense linears as `w`'s FP8 and bf16 fields (Engram's q and k come with the natives).
+pub fn setDense(w: *Layer, arena: mtl.Buffer, d: DensePlaces) void {
+    w.wq_a = fix(arena, d.wq_a);
+    w.wkv = fix(arena, d.wkv);
+    w.wq_b = fix(arena, d.wq_b);
+    w.wo_a = fix(arena, d.wo_a);
+    w.wo_b = fix(arena, d.wo_b);
+    w.ix_wq_b = fixOpt(arena, d.ix_wq_b);
+    w.comp_wkv = refOpt(arena, d.comp_wkv);
+    w.comp_wgate = refOpt(arena, d.comp_wgate);
+    w.ix_wk = refOpt(arena, d.ix_wk);
+    for (&w.shared, d.shared) |*o, v| o.* = fix(arena, v);
+    w.engram = if (d.eng_wkv) |v| .{ .wkv = fix(arena, v), .q = undefined, .k = undefined } else null;
+}
+
+/// The release's FP8 projections and MXFP4 experts of a layer: queued in `l`, filled into `w`'s arena and table.
+fn loadFp8(w: *Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.Device, block: []const u8, c: *const Config, layer: u32) !void {
+    const ex = c.expertsOf(layer);
+    const dense = try queueDense(l, block, c, layer);
     const ptrs = try a.alloc([6]Place, ex.count);
     defer a.free(ptrs);
     for (ptrs, 0..) |*p, e| {
@@ -319,20 +362,10 @@ fn loadFp8(w: *Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.
     w.arena = arena;
     w.table = table;
     w.setBacking(arena, l);
-    w.wq_a = fix(arena, wq_a);
-    w.wkv = fix(arena, wkv);
-    w.wq_b = fix(arena, wq_b);
-    w.wo_a = fix(arena, wo_a);
-    w.wo_b = fix(arena, wo_b);
-    w.ix_wq_b = fixOpt(arena, ix_wq_b);
-    w.comp_wkv = refOpt(arena, comp_wkv);
-    w.comp_wgate = refOpt(arena, comp_wgate);
-    w.ix_wk = refOpt(arena, ix_wk);
-    for (&w.shared, shared) |*d, v| d.* = fix(arena, v);
+    setDense(w, arena, dense);
     w.comp_norm = null;
     w.ix_k_norm = null;
     w.ix_wp = null;
-    w.engram = if (eng_wkv) |v| .{ .wkv = fix(arena, v), .q = undefined, .k = undefined } else null;
 }
 
 /// As `load`, with raw tensors wrapped in `map`'s shard buffers where their file offsets allow, the rest copied.
@@ -348,6 +381,7 @@ pub fn loadFrom(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *con
     w.layer = layer;
     w.gate_bvl = null;
     w.x3 = null;
+    w.fp8_dense = false;
     // the checkpoint's format picks the projections: the release's FP8 and MXFP4, or an EXL3 pack's trellises
     switch (c.format) {
         .release_fp8 => try loadFp8(&w, &l, a, io, device, block, c, layer),

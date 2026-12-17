@@ -76,7 +76,7 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
     if (ix_src) try g.rope(gp, e, s.ixq, s.ixqr, pos, table, R, c.index_heads, c.index_dim, @intCast(x.tables.positions));
     const cpos = x.byRatio(Meta.cpos, if (ratio > 0) ratio else 1);
     if (kv_src) {
-        if (w.x3) |*m| try x.x3Proj(e, m.m.ix_wk orelse return error.MissingProjection, s.latn, s.ik, false) else try g.mv(gp, e, s.latn, w.ix_wk.?, s.ik, R, D, c.index_dim, false);
+        if (w.x3 != null and !w.fp8_dense) try x.x3Proj(e, w.x3.?.m.ix_wk orelse return error.MissingProjection, s.latn, s.ik, false) else try g.mv(gp, e, s.latn, w.ix_wk.?, s.ik, R, D, c.index_dim, false);
         try g.rope(gp, e, s.latn, s.latr, cpos, table, R, 1, D, @intCast(x.tables.positions));
     }
     e.barrier();
@@ -134,7 +134,8 @@ fn compressIn(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rat
     const c = x.c;
     const s = x.s;
     const gp = &x.p.glue;
-    if (w.x3) |*m| {
+    if (w.x3 != null and !w.fp8_dense) {
+        const m = &w.x3.?;
         const wkv = m.m.comp_wkv orelse return error.MissingProjection;
         if (ratio == 1) return x.x3Proj(e, wkv, s.hn, s.lat, false);
         try x.x3Proj(e, wkv, s.hn, s.cf, true);
@@ -173,7 +174,8 @@ pub fn output(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
     const ol = c.o_lora;
     try f.actq(&x.p.fused, e, cv(f.Ref, s.o), cv(f.Ref, s.oq), g.Strides{ .k = kg, .nb = R, .na = G, .sa = kg, .sb = c.heads * c.head_dim, .ta = R * kg, .tb = kg });
     e.barrier();
-    if (w.x3) |*m| {
+    if (w.x3 != null and !w.fp8_dense) {
+        const m = &w.x3.?;
         const batched_ok = if (m.wo_a_desc) |desc| blk: {
             if (x.p.x3) |*p| if (m.wo_a_groups == G) {
                 break :blk try pipelines.exl3.woABatched(p, e, desc, G, kg, ol, s.oq, s.oa, R, s.x3);

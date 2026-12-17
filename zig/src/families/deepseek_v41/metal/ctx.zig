@@ -67,7 +67,7 @@ pub const Ctx = struct {
 
     /// A layer's dense linear `f` of the launch's rows: its EXL3 group on an EXL3 pack, else its FP8 projection.
     pub fn lin(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: *const weights.Layer, comptime f: Lin, out: Ref) !void {
-        if (w.x3) |*m| return x.x3Proj(e, exl3Of(m, f) orelse return error.MissingProjection, in, out, false);
+        if (w.x3 != null and !w.fp8_dense) return x.x3Proj(e, exl3Of(&w.x3.?, f) orelse return error.MissingProjection, in, out, false);
         return x.proj(e, in, fp8Of(w, f) orelse return error.MissingProjection, out, false);
     }
 

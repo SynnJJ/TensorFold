@@ -450,6 +450,21 @@ pub fn expertsFast(
     limit: f32,
     has_shared: bool,
 ) !void {
+    const routes = try prepareRoutes(fp, e, t, picks, scratch, rows, hidden, expert_width, topk);
+    try expertsPrepared(fp, e, in, t, picks, wts, shared_down, out, scratch, rows, hidden, expert_width, topk, limit, has_shared, routes);
+}
+
+pub const FastRoutes = struct {
+    fused_ids: Ref,
+    fused_sources: Ref,
+    down: x3.Experts,
+    down_rows: x3.Rows,
+    plan: ?x3.View,
+};
+
+/// After route selection, schedule the down plan before independent FP8 work.
+/// Keep the tail of scratch live until expertsPrepared consumes it.
+pub fn prepareRoutes(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, t: xe.Tables, picks: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32) !FastRoutes {
     const slots: usize = @as(usize, rows) * topk;
     const gu_slots: usize = slots * 2;
     const gu_part = try x3_fast.partialsOffset(hidden, expert_width, gu_slots);
@@ -459,13 +474,54 @@ pub fn expertsFast(
     const fused_ids = at(scratch, tail_off);
     const fused_sources = at(scratch, tail_off + routes_bytes);
 
-    x3_fast.encode.encodeGateUpRoutes(fp, e, view(picks), view(fused_ids), view(fused_sources), .{
+    const down_desc = x3.View{ .buffer = t.down.buf, .offset = t.down.off };
+    const down: x3.Experts = .{
+        .descriptors = down_desc,
+        .count = t.count,
+        .k = expert_width,
+        .n = hidden,
+    };
+    const down_rows: x3.Rows = .{
+        .count = slots,
+        .x_stride = expert_width,
+        .y_stride = hidden,
+        .input_rows = slots,
+        .output_rows = slots,
+        .routes = .{ .ids = view(picks), .repeat = 1 },
+    };
+    // The usual down-plan offset overlaps the live gate/up sums. The
+    // independent plan reserved by moeScratchBytes follows both route maps.
+    const extra = view(at(scratch, tail_off + 2 * routes_bytes));
+    const preplanned = try x3_fast.encode.preplanIndexed(fp, e, down, down_rows, extra);
+    return .{ .fused_ids = fused_ids, .fused_sources = fused_sources, .down = down, .down_rows = down_rows, .plan = preplanned };
+}
+
+pub fn expertsPrepared(
+    fp: *const x3_fast.Pipelines,
+    e: mtl.ComputeEncoder,
+    in: Ref,
+    t: xe.Tables,
+    picks: Ref,
+    wts: Ref,
+    shared_down: Ref,
+    out: Ref,
+    scratch: Ref,
+    rows: u32,
+    hidden: u32,
+    expert_width: u32,
+    topk: u32,
+    limit: f32,
+    has_shared: bool,
+    routes: FastRoutes,
+) !void {
+    const slots: usize = @as(usize, rows) * topk;
+    const gu_slots: usize = slots * 2;
+    x3_fast.encode.encodeGateUpRoutes(fp, e, view(picks), view(routes.fused_ids), view(routes.fused_sources), .{
         .rows = rows,
         .picks = topk,
         .experts = t.count,
     });
     const gate_desc = x3.View{ .buffer = t.gate.buf, .offset = t.gate.off };
-    const down_desc = x3.View{ .buffer = t.down.buf, .offset = t.down.off };
     try x3_fast.encode.encodeIndexed(fp, e, .{
         .descriptors = gate_desc,
         .count = @as(usize, t.count) * 2,
@@ -475,11 +531,11 @@ pub fn expertsFast(
         .count = gu_slots,
         .x_stride = hidden,
         .y_stride = expert_width,
-        .input_ids = view(fused_sources),
+        .input_ids = view(routes.fused_sources),
         .input_rows = rows,
         .output_rows = gu_slots,
-        .routes = .{ .ids = view(fused_ids), .repeat = 1 },
-    }, .{ .no_epilogue = true });
+        .routes = .{ .ids = view(routes.fused_ids), .repeat = 1 },
+    }, .{ .no_epilogue = true, .overlap_plan = true });
 
     const gu_sums_off = try x3_fast.sumsOffset(hidden, gu_slots);
     const gu_sums_gate = at(scratch, gu_sums_off);
@@ -491,9 +547,9 @@ pub fn expertsFast(
         view(gu_sums_up),
         view(wts),
         view(picks),
-        view(fused_ids),
+        view(routes.fused_ids),
         gate_desc,
-        down_desc,
+        routes.down.descriptors,
         view(scratch),
         .{
             .rows = @intCast(slots),
@@ -507,19 +563,11 @@ pub fn expertsFast(
         },
     );
 
-    try x3_fast.encode.encodeIndexed(fp, e, .{
-        .descriptors = down_desc,
-        .count = t.count,
-        .k = expert_width,
-        .n = hidden,
-    }, view(scratch), view(scratch), view(scratch), .{
-        .count = slots,
-        .x_stride = expert_width,
-        .y_stride = hidden,
-        .input_rows = slots,
-        .output_rows = slots,
-        .routes = .{ .ids = view(picks), .repeat = 1 },
-    }, .{ .prerotated = true, .no_epilogue = true });
+    try x3_fast.encode.encodeIndexed(fp, e, routes.down, view(scratch), view(scratch), view(scratch), routes.down_rows, .{
+        .prerotated = true,
+        .no_epilogue = true,
+        .preplanned = routes.plan,
+    });
 
     const dn_sums_off = try x3_fast.sumsOffset(expert_width, slots);
     x3_fast.encode.encodeRotCombine(
@@ -528,7 +576,7 @@ pub fn expertsFast(
         view(at(scratch, dn_sums_off)),
         view(shared_down),
         view(picks),
-        down_desc,
+        routes.down.descriptors,
         view(out),
         .{
             .rows = rows,

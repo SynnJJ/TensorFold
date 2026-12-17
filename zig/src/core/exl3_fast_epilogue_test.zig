@@ -59,7 +59,7 @@ fn cpuSwiGLURotated(
     }
 }
 
-test "parity: fused MoE epilogues (rot_swiglu_prerotate act_quant={0,1} + rot_combine) across rows=1,5,16,18" {
+test "parity: fused MoE epilogues (rot_swiglu_prerotate act_quant={0,1} + rot_combine) across rows=1..8,16,18" {
     const device = try mtl.Device.init();
     defer device.deinit();
     const queue = try device.queue();
@@ -98,7 +98,13 @@ test "parity: fused MoE epilogues (rot_swiglu_prerotate act_quant={0,1} + rot_co
     for ([_]Case{
         .{ .rows = 1, .picks = 3, .act_quant = false },
         .{ .rows = 1, .picks = 6, .act_quant = true },
+        .{ .rows = 2, .picks = 6, .act_quant = true },
+        .{ .rows = 3, .picks = 6, .act_quant = true },
+        .{ .rows = 4, .picks = 6, .act_quant = true },
         .{ .rows = 5, .picks = 6, .act_quant = false },
+        .{ .rows = 6, .picks = 6, .act_quant = true },
+        .{ .rows = 7, .picks = 6, .act_quant = true },
+        .{ .rows = 8, .picks = 6, .act_quant = true },
         .{ .rows = 16, .picks = 6, .act_quant = true },
         .{ .rows = 18, .picks = 6, .act_quant = true },
     }) |c| {
@@ -181,17 +187,23 @@ test "parity: fused MoE epilogues (rot_swiglu_prerotate act_quant={0,1} + rot_co
         }
 
         // 2. Fused path: gateup (no_epilogue) -> rot_swiglu_prerotate -> down (prerotated, no_epilogue) -> rot_combine!
-        {
+        const serial = try std.testing.allocator.alloc(u16, c.rows * k_hid);
+        defer std.testing.allocator.free(serial);
+        for ([_]bool{ false, true }) |overlap| {
+            @memset(branch_got.slice(u16, serial.len), if (overlap) 0xaaaa else 0x5555);
+            @memset(scratch_got.slice(u8, scratch_len), if (overlap) 0xaa else 0x55);
             const gu_sums_off = try fast.sumsOffset(k_hid, gu_slots);
             const dn_sums_off = try fast.sumsOffset(k_int, slots);
             const cb = queue.commandBuffer();
-            const e = cb.compute(.serial);
+            const e = cb.compute(.concurrent);
             for (0..n_exp) |i| {
                 ex.useMatrix(e, w1[i].matrix);
                 ex.useMatrix(e, w3[i].matrix);
                 ex.useMatrix(e, w2[i].matrix);
             }
-            try fast.encode.encodeIndexed(&p, e, exp_gu, .{ .buffer = x }, .{ .buffer = gate_buf }, .{ .buffer = scratch_got }, r_gu, .{ .no_epilogue = true });
+            const plan = if (overlap) try fast.encode.preplanIndexed(&p, e, exp_dn, r_dn, .{ .buffer = scratch_got, .offset = scratch_len - fast.moe_plan_bytes }) else null;
+            fast.encode.encodeGateUpRoutes(&p, e, .{ .buffer = route_ids }, .{ .buffer = fused_ids }, .{ .buffer = fused_src }, .{ .rows = @intCast(c.rows), .picks = @intCast(c.picks), .experts = n_exp });
+            try fast.encode.encodeIndexed(&p, e, exp_gu, .{ .buffer = x }, .{ .buffer = gate_buf }, .{ .buffer = scratch_got }, r_gu, .{ .no_epilogue = true, .overlap_plan = overlap });
             fast.encode.encodeRotSwiGLUPreRotate(
                 &p,
                 e,
@@ -205,9 +217,11 @@ test "parity: fused MoE epilogues (rot_swiglu_prerotate act_quant={0,1} + rot_co
                 .{ .buffer = scratch_got },
                 .{ .rows = @intCast(slots), .k = k_int, .weighted = 1, .experts = n_exp, .gateup_experts = 2 * n_exp, .up_row_off = @intCast(slots), .act_quant = @intFromBool(c.act_quant), .limit = 10.0 },
             );
-            try fast.encode.encodeIndexed(&p, e, exp_dn, .{ .buffer = scratch_got }, .{ .buffer = routed_buf }, .{ .buffer = scratch_got }, r_dn, .{ .prerotated = true, .no_epilogue = true });
+            try fast.encode.encodeIndexed(&p, e, exp_dn, .{ .buffer = scratch_got }, .{ .buffer = routed_buf }, .{ .buffer = scratch_got }, r_dn, .{ .prerotated = true, .no_epilogue = true, .preplanned = plan });
             fast.encode.encodeRotCombine(&p, e, .{ .buffer = scratch_got, .offset = dn_sums_off }, .{ .buffer = shared_down }, .{ .buffer = route_ids }, .{ .buffer = down_desc }, .{ .buffer = branch_got }, .{ .rows = @intCast(c.rows), .n = k_hid, .picks = @intCast(c.picks), .experts = n_exp, .shared_stride = k_hid, .y_stride = k_hid, .has_shared = 1 });
             try complete(cb, e);
+            const branch = branch_got.slice(u16, serial.len);
+            if (overlap) try std.testing.expectEqualSlices(u16, serial, branch) else @memcpy(serial, branch);
         }
 
         // Check rotated activations (<= 1 ULP in fp16 from Metal precise::exp vs host @exp) and final combined branch!

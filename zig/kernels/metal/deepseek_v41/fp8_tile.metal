@@ -183,3 +183,73 @@ TF_TILE(1, 2, float, "tf_dsv41_fp8_tile_r8_c16_f32")
 TF_TILE(1, 2, bfloat, "tf_dsv41_fp8_tile_r8_c16_bf16")
 TF_TILE(2, 2, float, "tf_dsv41_fp8_tile_r16_c16_f32")
 TF_TILE(2, 2, bfloat, "tf_dsv41_fp8_tile_r16_c16_bf16")
+
+// Decode, 5-8 rows: W * X^T directly in registers. Eight K groups per simdgroup,
+// 4..32 simdgroups per threadgroup. K is a multiple of 256, so every group is live.
+// A lane's two fragment elements are at (m, n) and (m, n+1).
+inline uint2 tf_dsv41_tile_coords(uint lane) {
+  return uint2((lane / 4 & 4) + (lane / 2 % 4), (lane / 4 & 2) * 2 + (lane % 2) * 2);
+}
+
+[[kernel, max_total_threads_per_threadgroup(1024)]] void tf_dsv41_fp8_tile_reg8_bf16(
+    const device uchar* X0 [[buffer(0)]], const device uchar* W0 [[buffer(1)]],
+    const device uchar* S0 [[buffer(2)]], device uchar* Y0 [[buffer(3)]],
+    constant TfDsv41Fp8TileArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint2 at = tf_dsv41_tile_coords(lane);
+  const uint col = tg.x * 8 + at.x;
+  const device uchar* W = W0 + long(tg.y) * a.ws + ulong(col) * a.K;
+  const device uchar* S = S0 + long(tg.y) * a.ss + ulong(col / 32) * a.groups;
+  device bfloat* Y = (device bfloat*)(Y0 + long(tg.y) * a.ys);
+  // Lanes differing by bit 1 read two adjacent K values from consecutive X rows,
+  // then exchange the off-diagonal elements. Repeat the last row for unused slots.
+  const bool odd = (at.x & 1) != 0;
+  const uint r = min(at.y + uint(odd), a.R - 1);
+  const device ushort* X = (const device ushort*)(X0 + long(tg.y) * a.xs) + ulong(r) * a.K + (at.x & ~1u);
+  float2 root;
+  #pragma clang loop unroll(disable)
+  for (uint h = 0; h < 2; ++h) {
+    float2 part[4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      const uint g = sg * 8 + h * 4 + i;
+      ushort4 u;
+      for (uint k = 0; k < 4; ++k) u[k] = *(const device ushort*)(W + 32 * g + 8 * k + at.y);
+      float v[8];
+      tf_dsv41_tile_w8(as_type<uint2>(u), S[g], v);
+      simdgroup_float8x8 acc(0.0f);
+      for (uint k = 0; k < 4; ++k) {
+        simdgroup_float8x8 wa, xb;
+        wa.thread_elements()[0] = v[2 * k];
+        wa.thread_elements()[1] = v[2 * k + 1];
+        const ushort2 pair = *(const device ushort2*)(X + 32 * g + 8 * k);
+        const ushort other = simd_shuffle_xor(odd ? pair.x : pair.y, 2);
+        xb.thread_elements()[0] = tf_dsv41_tile_x(odd ? other : pair.x);
+        xb.thread_elements()[1] = tf_dsv41_tile_x(odd ? pair.y : other);
+        simdgroup_multiply_accumulate(acc, wa, xb, acc);
+      }
+      part[i] = float2(acc.thread_elements()[0], acc.thread_elements()[1]);
+    }
+    const float2 sum = (part[0] + part[1]) + (part[2] + part[3]);
+    root = h == 0 ? sum : root + sum;
+  }
+  threadgroup float2 roots[32 * 32];
+  roots[sg * 32 + lane] = root;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Four simdgroups finish eight output pairs each. Each quarter reduces eight
+  // adjacent roots, then the quarters meet in the same zero-padded pair tree.
+  if (sg < 4) {
+    const uint l = sg * 8 + lane % 8, q = lane / 8;
+    float2 v[8];
+    for (uint i = 0; i < 8; ++i) v[i] = q * 8 + i < a.sgs ? roots[(q * 8 + i) * 32 + l] : float2(0);
+    for (uint s = 1; s < 8; s *= 2)
+      for (uint i = 0; i < 8; i += 2 * s) v[i] += v[i + s];
+    v[0] += simd_shuffle_xor(v[0], 8);
+    v[0] += simd_shuffle_xor(v[0], 16);
+    if (q == 0) {
+      const uint2 out = tf_dsv41_tile_coords(l);
+      for (uint j = 0; j < 2; ++j)
+        if (out.y + j < a.R) Y[ulong(out.y + j) * a.N + tg.x * 8 + out.x] = bfloat(v[0][j]);
+    }
+  }
+}

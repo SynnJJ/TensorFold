@@ -257,7 +257,7 @@ pub fn scratchBytes(k: usize, n: usize, rows: usize, max_splits: usize) !usize {
     return std.math.add(usize, p_off, @max(moe_plan_bytes, split_bytes));
 }
 
-/// Total scratch bytes for fused routed MoE (`gate+up` over `2 * slots`, `down`, and tail route maps).
+/// Total scratch bytes for fused routed MoE (`gate+up` over `2 * slots`, `down`, tail route maps and an independent down plan).
 pub fn moeScratchBytes(hidden: usize, expert_width: usize, slots: usize) !usize {
     try x3.shape(hidden, expert_width);
     try x3.shape(expert_width, hidden);
@@ -266,7 +266,7 @@ pub fn moeScratchBytes(hidden: usize, expert_width: usize, slots: usize) !usize 
     const gu_base = try std.math.add(usize, try partialsOffset(hidden, expert_width, gu_slots), moe_plan_bytes);
     const dn_base = try std.math.add(usize, try partialsOffset(expert_width, hidden, slots), moe_plan_bytes);
     const routes_tail = align16(try std.math.mul(usize, gu_slots, 4)) * 2;
-    return std.math.add(usize, @max(gu_base, dn_base), routes_tail);
+    return std.math.add(usize, @max(gu_base, dn_base), routes_tail + moe_plan_bytes);
 }
 
 test "exl3_fast dispatch and scratch accounting" {

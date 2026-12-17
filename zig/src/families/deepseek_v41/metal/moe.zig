@@ -87,7 +87,7 @@ pub fn join(x: *const Ctx, e: mtl.ComputeEncoder, sh: Shape, j: Join, call: ex.C
 }
 
 /// The shared expert's w1 and w3 on one input: one dispatch of two launches when both live in the same buffers.
-fn sharedUp(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, in: ctx_.Ref) !void {
+pub fn sharedUp(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, in: ctx_.Ref) !void {
     const s = x.s;
     const w1 = w.shared[0];
     const w3 = w.shared[2];

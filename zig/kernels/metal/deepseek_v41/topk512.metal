@@ -39,20 +39,8 @@ inline uint2 tf_topk512_pick(threadgroup atomic_uint* bins, uint k, threadgroup 
   return r;
 }
 
-[[max_total_threads_per_threadgroup(TF_TG)]] kernel void tf_topk512(
-    constant TfTopk512Args& args [[buffer(0)]],
-    device const uint* scores [[buffer(1)]],
-    device const int* visible [[buffer(2)]],
-    device int* selected [[buffer(3)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]]) {
-  threadgroup atomic_uint bins[TF_BINS];
-  threadgroup uint sc[34], part[64];
-  const uint n = min(uint(max(visible[row], 0)), args.width);
-  device const uint* s = scores + ulong(row) * args.width;
-  device int* out = selected + ulong(row) * TF_K;
+inline void tf_topk512_row(device const uint* s, device int* out, uint n, device const uint* list, bool compact,
+    threadgroup atomic_uint* bins, threadgroup uint* sc, threadgroup uint* part, uint tid, uint lane, uint simd) {
   const uint keep = min(n, TF_K);
   const uint m = (TF_CTL == 3 && n > 0u) ? n - 1u : n;
 #if TF_CTL == 4
@@ -70,7 +58,7 @@ inline uint2 tf_topk512_pick(threadgroup atomic_uint* bins, uint k, threadgroup 
       if (pass == 0u) {
         uint b3 = 0u;
         for (uint i = tid; i < m; i += TF_TG) {
-          const uint bin = tf_topk512_key(s[i]) >> 21u;
+          const uint bin = tf_topk512_key(s[compact ? list[i] : i]) >> 21u;
           if (bin == 3u) ++b3;
           else atomic_fetch_add_explicit(bins + bin, 1u, memory_order_relaxed);
         }
@@ -78,7 +66,7 @@ inline uint2 tf_topk512_pick(threadgroup atomic_uint* bins, uint k, threadgroup 
         if (lane == 0u && sb3 != 0u) atomic_fetch_add_explicit(bins + 3u, sb3, memory_order_relaxed);
       } else {
         for (uint i = tid; i < m; i += TF_TG) {
-          const uint key = tf_topk512_key(s[i]);
+          const uint key = tf_topk512_key(s[compact ? list[i] : i]);
           if ((key >> up) == prefix) atomic_fetch_add_explicit(bins + ((key >> shift) & mask), 1u, memory_order_relaxed);
         }
       }
@@ -96,7 +84,7 @@ inline uint2 tf_topk512_pick(threadgroup atomic_uint* bins, uint k, threadgroup 
   uint gt_run = 0u, eq_run = 0u;
   for (uint base = 0; base < m && gt_run + min(eq_run, wanted) < keep; base += TF_TG) {
     const uint i = base + tid;
-    const uint key = i < m ? tf_topk512_key(s[i]) : 0u;
+    const uint key = i < m ? tf_topk512_key(s[compact ? list[i] : i]) : 0u;
     const uint gt = (i < m && (n <= TF_K || key > threshold)) ? 1u : 0u;
     const uint eq = (i < m && n > TF_K && key == threshold) ? 1u : 0u;
     const uint packed = gt | (eq << 16);
@@ -112,9 +100,142 @@ inline uint2 tf_topk512_pick(threadgroup atomic_uint* bins, uint k, threadgroup 
     }
     const uint gt_x = gt_run + (before & 0xffffu), eq_x = eq_run + (before >> 16);
     const uint eq_taken = TF_CTL == 2 ? (eq_x > skip ? eq_x - skip : 0u) : min(eq_x, wanted);
-    if (gt != 0u || (eq != 0u && (TF_CTL == 2 ? eq_x >= skip : eq_x < wanted))) out[gt_x + eq_taken] = int(i);
+    if (gt != 0u || (eq != 0u && (TF_CTL == 2 ? eq_x >= skip : eq_x < wanted))) out[gt_x + eq_taken] = int(compact ? list[i] : i);
     gt_run += total & 0xffffu;
     eq_run += total >> 16;
   }
   for (uint i = keep + tid; i < TF_K; i += TF_TG) out[i] = -1;
+}
+
+[[max_total_threads_per_threadgroup(TF_TG)]] kernel void tf_topk512(
+    constant TfTopk512Args& args [[buffer(0)]],
+    device const uint* scores [[buffer(1)]],
+    device const int* visible [[buffer(2)]],
+    device int* selected [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint bins[TF_BINS];
+  threadgroup uint sc[34], part[64];
+  const uint n = min(uint(max(visible[row], 0)), args.width);
+  device const uint* s = scores + ulong(row) * args.width;
+  device int* out = selected + ulong(row) * TF_K;
+  tf_topk512_row(s, out, n, nullptr, false, bins, sc, part, tid, lane, simd);
+}
+
+// Decode: split a row into 4K chunks (the last absorbs the remainder). Each
+// chunk uses 1024 ushorts of the now-free candidate score scratch. The upper
+// tail of a coarse histogram is a superset of the exact answer. Compact it in
+// input order so the final radix pass has exactly the original tie order.
+struct TfTopSplit {
+  uint width, chunks;
+};
+
+// Monotone in tf_topk512_key. Spend the bins on the middle 16 exponents of
+// each sign. Saturation only increases the size of the candidate set.
+inline uint tf_top_bin(uint key) {
+  const uint mag = key >> 31 ? key : ~key;
+  const uint b = clamp((mag >> 18) & 8191u, 119u * 32, 135u * 32 - 1) - 119u * 32;
+  return key >> 31 ? 512 + b : 511 - b;
+}
+
+[[max_total_threads_per_threadgroup(TF_TG)]] kernel void tf_top_hist(constant TfTopSplit& a [[buffer(0)]], device const uint* scores [[buffer(1)]],
+    device const int* visible [[buffer(2)]], device ushort* hist [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint bins[1024];
+  threadgroup uint part[32];
+  const uint n = min(uint(max(visible[tg.y], 0)), a.width);
+  const uint end = tg.x + 1 == a.chunks ? n : min(n, (tg.x + 1) * 4096);
+  atomic_store_explicit(bins + tid, 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint zeros = 0;
+  for (uint i = tg.x * 4096 + tid; i < end; i += TF_TG) {
+    const uint b = tf_top_bin(tf_topk512_key(scores[tg.y * a.width + i]));
+    if (b == 0) ++zeros;
+    else atomic_fetch_add_explicit(bins + b, 1, memory_order_relaxed);
+  }
+  const uint z = simd_sum(zeros);
+  if (!lane && z) atomic_fetch_add_explicit(bins, z, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint b = 1023 - tid;
+  uint count = simd_prefix_inclusive_sum(atomic_load_explicit(bins + b, memory_order_relaxed));
+  if (lane == 31) part[sg] = count;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  count += simd_sum(lane < sg ? part[lane] : 0u);
+  hist[(tg.y * a.chunks + tg.x) * 1024 + b] = ushort(count);
+}
+
+// The selected buffer temporarily holds the cutoff, total and exclusive chunk offsets.
+[[max_total_threads_per_threadgroup(TF_TG)]] kernel void tf_top_cut(constant TfTopSplit& a [[buffer(0)]], device uint* sel [[buffer(3)]],
+    device const ushort* hist [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint part[32];
+  hist += row * a.chunks * 1024;
+  sel += row * TF_K;
+  uint total = 0;
+  for (uint c = 0; c < a.chunks; ++c) total += hist[c * 1024 + tid];
+  const uint b = simd_max(total >= TF_K ? tid : 0u);
+  if (!lane) part[sg] = b;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const uint cut = simd_max(part[lane]);
+    uint offset = 0;
+    for (uint i = 0; i < a.chunks; i += 32) {
+      const uint count = i + lane < a.chunks ? hist[(i + lane) * 1024 + cut] : 0;
+      sel[2 + i + lane] = offset + simd_prefix_exclusive_sum(count);
+      offset += simd_sum(count);
+    }
+    if (!lane) { sel[0] = cut; sel[1] = offset; }
+  }
+}
+
+// Reuse the histogram storage as an ordered index list. A broad cutoff bin
+// can exceed the list bound, in which case finish scans the original scores.
+[[max_total_threads_per_threadgroup(TF_TG)]] kernel void tf_top_compact(constant TfTopSplit& a [[buffer(0)]], device const uint* scores [[buffer(1)]],
+    device const int* visible [[buffer(2)]], device const uint* sel [[buffer(3)]],
+    device uint* list [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  sel += tg.y * TF_K;
+  if (sel[1] > a.chunks * 512) return;
+  list += tg.y * a.chunks * 512;
+  const uint n = min(uint(max(visible[tg.y], 0)), a.width);
+  const uint end = tg.x + 1 == a.chunks ? n : min(n, (tg.x + 1) * 4096);
+  uint offset = sel[2 + tg.x];
+  threadgroup uint part[64];
+  for (uint base = tg.x * 4096; base < end; base += TF_TG) {
+    const uint i = base + tid;
+    const uint take = i < end && tf_top_bin(tf_topk512_key(scores[tg.y * a.width + i])) >= sel[0];
+    const uint ex = simd_prefix_exclusive_sum(take);
+    threadgroup uint* p = part + 32 * ((base / TF_TG) & 1);
+    if (lane == 31) p[sg] = ex + take;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint v = p[lane];
+    const uint before = simd_sum(lane < sg ? v : 0u);
+    if (take) list[offset + before + ex] = i;
+    offset += simd_sum(v);
+  }
+}
+
+[[max_total_threads_per_threadgroup(TF_TG)]] kernel void tf_top_finish(
+    constant TfTopSplit& args [[buffer(0)]],
+    device const uint* scores [[buffer(1)]],
+    device const int* visible [[buffer(2)]],
+    device int* selected [[buffer(3)]],
+    device const uint* list [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint bins[TF_BINS];
+  threadgroup uint sc[34], part[64];
+  device int* out = selected + row * TF_K;
+  const uint count = uint(out[1]);
+  const bool compact = count <= args.chunks * 512;
+  const uint n = compact ? count : min(uint(max(visible[row], 0)), args.width);
+  threadgroup_barrier(mem_flags::mem_device);
+  tf_topk512_row(scores + row * args.width, out, n, list + row * args.chunks * 512, compact, bins, sc, part, tid, lane, simd);
 }

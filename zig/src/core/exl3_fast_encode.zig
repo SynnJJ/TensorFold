@@ -24,6 +24,10 @@ pub const Options = struct {
     force_moe128: ?bool = null,
     /// Force the indirect-bucketed MoE plan even when `rows < 15` (used by unit tests and contracts).
     force_bucketed: bool = false,
+    /// Input, source IDs and routes are disjoint from the plan in partials.
+    overlap_plan: bool = false,
+    /// Plan already visible from preplanIndexed with identical rows, experts and default dispatch.
+    preplanned: ?View = null,
     /// Force 16-col narrow dense kernels even when `n > p.narrow_n`.
     force_narrow: bool = false,
 };
@@ -81,7 +85,6 @@ fn encodeRotateIn(p: *const Pipelines, e: mtl.ComputeEncoder, x: View, su: View,
     bind(e, descriptors, 6);
     const width: usize = (a.k / 128 + 3) / 4;
     e.dispatchGroups(.{ .width = width, .height = a.rows }, .{ .width = 128 });
-    e.barrier();
 }
 
 fn encodeRotateOut(p: *const Pipelines, e: mtl.ComputeEncoder, sums: View, sv: View, bias: View, y: View, a: FastArgs, r: Rows, routes: View, descriptors: View) void {
@@ -133,7 +136,10 @@ pub fn encodeDense(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, x: Vie
     const bias = m.bias orelse m.svh;
     const routes = if (r.routes) |rt| rt.ids else scratch;
 
-    if (!opts.prerotated) encodeRotateIn(p, e, x, m.suh, scratch, a, r, routes, scratch);
+    if (!opts.prerotated) {
+        encodeRotateIn(p, e, x, m.suh, scratch, a, r, routes, scratch);
+        e.barrier();
+    }
     const rot_in = if (opts.prerotated) x else scratch;
 
     if (a.routed == 0 and a.rows <= 16) {
@@ -223,6 +229,34 @@ pub fn encodeDense(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, x: Vie
     if (!opts.no_epilogue) encodeRotateOut(p, e, sums, m.svh, bias, y, a, r, routes, scratch);
 }
 
+fn needsPlan(r: Rows, force: bool) bool {
+    return !r.grouped and r.count <= fast.moe_plan_max_rows and (r.count >= 15 or force);
+}
+
+fn encodePlan(p: *const Pipelines, e: mtl.ComputeEncoder, routes: View, descriptors: View, plan: View, a: FastArgs) void {
+    e.setPipeline(p.moe_plan);
+    bind(e, routes, 0);
+    bind(e, descriptors, 1);
+    bind(e, plan, 2);
+    e.setValue(a, 3);
+    e.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
+}
+
+/// Schedule an independent down plan alongside gate/up route expansion. The caller
+/// must issue a barrier before consuming it and keep the plan live across gate/up.
+pub fn preplanIndexed(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Experts, r: Rows, plan: View) !?View {
+    if (!needsPlan(r, false)) return null;
+    if (r.routes == null or experts.count == 0 or experts.count > std.math.maxInt(u32)) return error.InvalidExl3Experts;
+    try checkView(experts.descriptors, try std.math.mul(usize, experts.count, @sizeOf(x3.ExpertDescriptor)), 8);
+    try checkView(plan, fast.moe_plan_bytes, 16);
+    var a = try baseArgs(experts.k, experts.n, r);
+    a.indexed = 1;
+    a.experts = @intCast(experts.count);
+    a.splits = if (p.prefer_moe128) 128 else 1;
+    encodePlan(p, e, r.routes.?.ids, experts.descriptors, plan, a);
+    return plan;
+}
+
 /// Fast indexed routed MoE projection with unique-expert indirect bucketing (`moe128` vs 16-col `W=8`).
 pub fn encodeIndexed(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Experts, x: View, y: View, scratch: View, r: Rows, opts: Options) !void {
     if (r.routes == null or experts.count == 0 or experts.count > std.math.maxInt(u32)) return error.InvalidExl3Experts;
@@ -240,9 +274,24 @@ pub fn encodeIndexed(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Expert
     const partials_off = try fast.partialsOffset(experts.k, experts.n, r.count);
     try checkView(scratch, partials_off, 16);
     const sums = View{ .buffer = scratch.buffer, .offset = scratch.offset + sums_off };
-    const partials = View{ .buffer = scratch.buffer, .offset = scratch.offset + partials_off };
+    const plan = opts.preplanned orelse View{ .buffer = scratch.buffer, .offset = scratch.offset + partials_off };
+    const can_plan = needsPlan(r, opts.force_bucketed) and
+        plan.buffer.length() >= plan.offset + fast.moe_plan_bytes;
+    if (opts.preplanned != null) {
+        if (!can_plan or !opts.prerotated or opts.force_moe128 != null) return error.InvalidExl3Preplan;
+        try checkView(plan, fast.moe_plan_bytes, 16);
+    }
 
-    if (!opts.prerotated) encodeRotateIn(p, e, x, scratch, scratch, a, r, routes, experts.descriptors);
+    const use_moe128 = opts.force_moe128 orelse p.prefer_moe128;
+    if (can_plan) a.splits = if (use_moe128) 128 else 1;
+    // Start the single-group planner before the wide rotation. Rotation
+    // writes only the scratch prefix, so one barrier covers both dispatches.
+    const early = can_plan and opts.overlap_plan and !opts.prerotated;
+    if (early) encodePlan(p, e, routes, experts.descriptors, plan, a);
+    if (!opts.prerotated) {
+        encodeRotateIn(p, e, x, scratch, scratch, a, r, routes, experts.descriptors);
+        e.barrier();
+    }
     const rot_in = if (opts.prerotated) x else scratch;
 
     if (r.grouped) {
@@ -258,48 +307,20 @@ pub fn encodeIndexed(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Expert
         e.dispatchGroups(.{ .width = a.n / 64, .height = (@as(usize, a.rows) + 63) / 64 }, .{ .width = 256 });
         e.barrier();
     } else {
-        const use_moe128 = opts.force_moe128 orelse p.prefer_moe128;
-        const can_plan = a.rows <= fast.moe_plan_max_rows and
-            (a.rows >= 15 or opts.force_bucketed) and
-            scratch.buffer.length() >= scratch.offset + partials_off + fast.moe_plan_bytes;
-        if (use_moe128 and can_plan) {
-            a.splits = 128;
-            e.setPipeline(p.moe_plan);
-            bind(e, routes, 0);
-            bind(e, experts.descriptors, 1);
-            bind(e, partials, 2);
-            e.setValue(a, 3);
-            e.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
-            e.barrier();
-            inline for (0..6) |bi| {
-                e.setPipeline(p.moe128_buckets[bi]);
-                bind(e, rot_in, 0);
-                bind(e, experts.descriptors, 1);
-                bind(e, partials, 2);
-                bind(e, sums, 3);
-                e.setValue(a, 4);
-                e.setBuffer(p.codebook_table, 0, 5);
-                e.dispatchIndirect(partials.buffer, partials.offset + bi * 16, .{ .width = 512 });
+        if (can_plan) {
+            if (!early and opts.preplanned == null) {
+                encodePlan(p, e, routes, experts.descriptors, plan, a);
+                e.barrier();
             }
-            e.barrier();
-        } else if (!use_moe128 and can_plan) {
-            a.splits = 1;
-            e.setPipeline(p.moe_plan);
-            bind(e, routes, 0);
-            bind(e, experts.descriptors, 1);
-            bind(e, partials, 2);
-            e.setValue(a, 3);
-            e.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
-            e.barrier();
             inline for (0..6) |bi| {
-                e.setPipeline(p.moe_buckets[bi]);
+                e.setPipeline(if (use_moe128) p.moe128_buckets[bi] else p.moe_buckets[bi]);
                 bind(e, rot_in, 0);
                 bind(e, experts.descriptors, 1);
-                bind(e, partials, 2);
+                bind(e, plan, 2);
                 bind(e, sums, 3);
                 e.setValue(a, 4);
                 e.setBuffer(p.codebook_table, 0, 5);
-                e.dispatchIndirect(partials.buffer, partials.offset + bi * 16, .{ .width = 256 });
+                e.dispatchIndirect(plan.buffer, plan.offset + bi * 16, .{ .width = if (use_moe128) 512 else 256 });
             }
             e.barrier();
         } else if (use_moe128) {
@@ -352,7 +373,10 @@ pub fn encodeBatched(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Expert
     try checkView(scratch, partials_off, 16);
     const sums = View{ .buffer = scratch.buffer, .offset = scratch.offset + sums_off };
 
-    if (!opts.prerotated) encodeRotateIn(p, e, x, scratch, scratch, a, r, routes, experts.descriptors);
+    if (!opts.prerotated) {
+        encodeRotateIn(p, e, x, scratch, scratch, a, r, routes, experts.descriptors);
+        e.barrier();
+    }
     const rot_in = if (opts.prerotated) x else scratch;
 
     e.setPipeline(p.batched[pick.idx]);

@@ -257,7 +257,7 @@ inline void tf_dsv41_w4(uint word, float x256, thread float (&w)[4]) {
   w[0] = float(a.x) * x256, w[1] = float(b.x) * x256, w[2] = float(a.y) * x256, w[3] = float(b.y) * x256;
 }
 
-// tf_dsv41_fp8_whole decoding each word at its use, X 8 bytes a time: same chains and tree; rows past R repeat R - 1.
+// Decode words at their use. Same 32-term chains and tree. Padded tiers repeat the last row.
 template <uint RT, uint NB, uint CL, typename T>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void tf_dsv41_fp8_lean(
     const device uchar* X0 [[buffer(0)]], const device uchar* W0 [[buffer(1)]],
@@ -295,7 +295,28 @@ template <uint RT, uint NB, uint CL, typename T>
     fast = fast && code[nb] <= 247u && !any(((m0 | m1) & 0x80808080u) != 0u);
     x256[nb] = tf_dsv41_scale(code[nb]).x256;
   }
-  if (g < a.groups && fast) {
+  if (g < a.groups && fast && RT >= 2 && RT <= 4 && is_same<T, bfloat>::value && TF_CTL == 0) {
+    // These tiers have exactly RT rows. Read eight BF16 inputs at a time,
+    // limiting the four-row tier to two words per column to reduce register pressure.
+    constexpr uint words = NB == 1 && RT < 4 ? 4 : 2;
+    for (uint q = 0; q < 8 / words; ++q) {
+      float w[NB][words][4];
+      for (uint nb = 0; nb < NB; ++nb)
+        for (uint j = 0; j < words; ++j) {
+          const uint word = q * words + j;
+          tf_dsv41_w4(raw[nb][word / 4][word % 4], x256[nb], w[nb][j]);
+        }
+      for (uint r = 0; r < RT; ++r) {
+        for (uint h = 0; h < words / 2; ++h) {
+          const uint4 xq = X[ulong(r) * (a.K / 8) + 4 * g + q * (words / 2) + h];
+          const bfloat4 x[2] = {as_type<bfloat4>(xq.xy), as_type<bfloat4>(xq.zw)};
+          for (uint i = 0; i < 8; ++i)
+            for (uint nb = 0; nb < NB; ++nb)
+              acc[nb][r] = tf_dsv41_step(acc[nb][r], float(x[i / 4][i % 4]), w[nb][2 * h + i / 4][i % 4]);
+        }
+      }
+    }
+  } else if (g < a.groups && fast) {
     const device uint2* X2 = (const device uint2*)X;
     for (uint h = 0; h < 2; ++h)
       for (uint q = 0; q < 4; ++q) {

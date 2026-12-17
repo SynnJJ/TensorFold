@@ -22,6 +22,7 @@ const Args = extern struct { K: u32, N: u32, R: u32, groups: u32, per: u32, sgs:
 pub const Pipelines = struct {
     /// [8-row tiles - 1][8-column blocks - 1][out f32, bf16]
     p: [2][2][2]mtl.Pipeline,
+    reg8: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.dsv41.fp8_tile);
@@ -38,10 +39,12 @@ pub const Pipelines = struct {
             out.p[i][j][k] = try mtl.Pipeline.init(device, lib, "tf_dsv41_fp8_tile_" ++ t ++ "_" ++ cb ++ "_" ++ o, false);
             made += 1;
         };
+        out.reg8 = try mtl.Pipeline.init(device, lib, "tf_dsv41_fp8_tile_reg8_bf16", false);
         return out;
     }
 
     pub fn deinit(p: *Pipelines) void {
+        p.reg8.deinit();
         for (p.p) |t| for (t) |c| for (c) |x| x.deinit();
     }
 };
@@ -73,8 +76,15 @@ pub fn fits(c: Call) bool {
     return valid(c, formOf(c.k, c.n));
 }
 
+/// The register tile consumes eight complete 32-element groups per simdgroup.
+/// Four simdgroups finish the tile and at most 32 fit in one threadgroup.
+fn registerShape(c: Call, launches: u32) bool {
+    return c.out == .bf16 and c.k % 256 == 0 and c.k >= 1024 and c.k <= 8192 and c.n * launches >= 1024;
+}
+
 /// Rows the decode forward takes this tile from for `launches` launches of a call (above max_rows: never).
 pub fn minRows(c: Call, launches: u32) u32 {
+    if (registerShape(c, launches)) return 5;
     const cols = c.n * launches;
     if (cols < 1024) return max_rows + 1; // the row kernel reads these weights faster at every row count
     return if (cols < 2048) 7 else 6;
@@ -87,6 +97,10 @@ pub fn takes(c: Call, launches: u32) bool {
 
 /// X [rows][K] bf16, W [N][K] E4M3, S [N/32][K/32] E8M0, Y [rows][N]; equal to fp8_rows at any row count or form.
 pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: Ref, y: Ref, c: Call, b: Batch) !void {
+    if (c.rows >= 5 and c.rows <= 8 and registerShape(c, b.n)) {
+        if (!fits(c) or b.n == 0) return error.BadFp8Shape;
+        return dispatch(p.reg8, e, x, w, s, y, c, b, 8, 8, c.k / 256);
+    }
     return encodeAs(p, e, x, w, s, y, c, b, formFor(c.k, c.n, b.n));
 }
 
@@ -94,15 +108,20 @@ pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: Ref
 pub fn encodeAs(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: Ref, y: Ref, c: Call, b: Batch, f: Form) !void {
     if (!fits(c) or b.n == 0) return error.BadFp8Shape;
     if (!valid(c, f)) return error.BadFp8Split;
+    const pipeline = p.p[if (c.rows > 8) 1 else 0][f.nj - 1][@backingInt(c.out)];
+    dispatch(pipeline, e, x, w, s, y, c, b, 8 * f.nj, padded(c.k / 32) / f.sgs, f.sgs);
+}
+
+fn dispatch(pipeline: mtl.Pipeline, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: Ref, y: Ref, c: Call, b: Batch, cols: u32, per: u32, sgs: u32) void {
     const groups = c.k / 32;
-    const args = Args{ .K = c.k, .N = c.n, .R = c.rows, .groups = groups, .per = padded(groups) / f.sgs, .sgs = f.sgs, .xs = b.xs, .ws = b.ws, .ss = b.ss, .ys = b.ys };
-    e.setPipeline(p.p[if (c.rows > 8) 1 else 0][f.nj - 1][@backingInt(c.out)]);
+    const args = Args{ .K = c.k, .N = c.n, .R = c.rows, .groups = groups, .per = per, .sgs = sgs, .xs = b.xs, .ws = b.ws, .ss = b.ss, .ys = b.ys };
+    e.setPipeline(pipeline);
     e.setBuffer(x.buf, x.off, 0);
     e.setBuffer(w.buf, w.off, 1);
     e.setBuffer(s.buf, s.off, 2);
     e.setBuffer(y.buf, y.off, 3);
     e.setValue(args, 4);
-    e.dispatchGroups(mtl.Size.of(c.n / (8 * f.nj), b.n, 1), mtl.Size.of(32 * f.sgs, 1, 1));
+    e.dispatchGroups(mtl.Size.of(c.n / cols, b.n, 1), mtl.Size.of(32 * sgs, 1, 1));
 }
 
 test "the tile's form covers every release shape within its tree" {

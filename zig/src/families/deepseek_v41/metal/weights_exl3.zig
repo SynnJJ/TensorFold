@@ -213,6 +213,8 @@ pub fn finish(p: Places, arena: mtl.Buffer, table: mtl.Buffer) !Layer {
 pub fn load(w: *weights.Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.Device, block: []const u8, c: *const Config, layer: u32) !void {
     const p = try place(l, a, block, c, layer);
     defer a.free(p.experts);
+    // a mixed pack keeps the release's dense linears beside the trellises: those run as FP8, the experts as EXL3
+    const dense: ?weights.DensePlaces = if (weights.hasReleaseDense(l.pack, block)) try weights.queueDense(l, block, c, layer) else null;
     const arena = try device.buffer(@max(l.size, 256), mtl.ResourceOptions.shared);
     errdefer arena.deinit();
     try l.fill(io, arena.contents()[0..l.size]);
@@ -227,6 +229,10 @@ pub fn load(w: *weights.Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, dev
     w.shared = @splat(none);
     inline for (.{ "ix_wq_b", "comp_wkv", "comp_wgate", "ix_wk", "comp_norm", "ix_k_norm", "ix_wp" }) |f| @field(w, f) = null;
     w.engram = if (c.isEngram(layer)) .{ .wkv = none, .q = undefined, .k = undefined } else null;
+    if (dense) |d| {
+        weights.setDense(w, arena, d);
+        w.fp8_dense = true;
+    }
 }
 
 test {

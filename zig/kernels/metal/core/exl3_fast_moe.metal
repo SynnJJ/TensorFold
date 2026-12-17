@@ -232,21 +232,25 @@ struct TfMoePlan {
     device TfMoePlan* plan [[buffer(2)]],
     constant TfExl3FastArgs& a [[buffer(3)]],
     uint tid [[thread_index_in_threadgroup]]) {
+  // The same plan as the one-lane version (same grouping, buckets and job order); the device
+  // reads and writes are spread over the 32 lanes so one lane no longer waits on each in turn.
+  threadgroup uint rt_arr[768];
   threadgroup uint ex_arr[768];
   threadgroup uchar cnt_arr[768];
   threadgroup ushort row_arr[768][4];
   threadgroup uchar bkt_arr[768];
+  threadgroup ushort dst_arr[768];
   threadgroup ushort open_job[1024];
-  threadgroup ushort bcnt[6];
-  threadgroup ushort boff[6];
+  threadgroup uint nj_s;
+  const uint n = min(a.rows, 768u);
   for (uint k = tid; k < 1024u; k += 32u) open_job[k] = 0xFFFFu;
+  for (uint i = tid; i < n; i += 32u) rt_arr[i] = routes[i];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u) {
     uint nj = 0u;
-    const uint n = min(a.rows, 768u);
     const bool hashed = a.experts <= 1024u;
     for (uint i = 0u; i < n; ++i) {
-      const uint ex = routes[i];
+      const uint ex = rt_arr[i];
       if (ex >= a.experts) continue;
       uint found = 0xFFFFu;
       if (hashed) {
@@ -273,23 +277,30 @@ struct TfMoePlan {
         if (hashed and c + 1u == 4u) open_job[ex] = 0xFFFFu;
       }
     }
-    for (uint b = 0u; b < 6u; ++b) bcnt[b] = 0u;
-    for (uint j = 0u; j < nj; ++j) {
-      const TfExl3FastExpert d = descriptors[ex_arr[j]];
-      const bool width_ok = (a.splits != 128u) || (d.reserved == 0u) || ((d.reserved & 127u) == 0u);
-      const bool fast_ok = width_ok && (d.codebook == 2u);
-      uint b = 5u;
-      if (fast_ok && d.halves == 6u) b = (cnt_arr[j] == 1u) ? 0u : 1u;
-      else if (fast_ok && d.halves == 5u) b = 2u;
-      else if (fast_ok && d.halves == 8u) b = 3u;
-      else if (fast_ok && d.halves == 4u) b = 4u;
-      bkt_arr[j] = uchar(b);
-      bcnt[b] += 1u;
-    }
+    nj_s = nj;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint nj = nj_s;
+  for (uint j = tid; j < nj; j += 32u) {
+    const TfExl3FastExpert d = descriptors[ex_arr[j]];
+    const bool width_ok = (a.splits != 128u) || (d.reserved == 0u) || ((d.reserved & 127u) == 0u);
+    const bool fast_ok = width_ok && (d.codebook == 2u);
+    uint b = 5u;
+    if (fast_ok && d.halves == 6u) b = (cnt_arr[j] == 1u) ? 0u : 1u;
+    else if (fast_ok && d.halves == 5u) b = 2u;
+    else if (fast_ok && d.halves == 8u) b = 3u;
+    else if (fast_ok && d.halves == 4u) b = 4u;
+    bkt_arr[j] = uchar(b);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    uint bcnt[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+    for (uint j = 0u; j < nj; ++j) bcnt[bkt_arr[j]] += 1u;
     uint acc = 0u;
+    uint cur[6];
     const uint gx = (a.splits == 128u) ? (a.n / 128u) : (a.n / 16u);
     for (uint b = 0u; b < 6u; ++b) {
-      boff[b] = ushort(acc);
+      cur[b] = acc;
       plan->off[b] = acc;
       const uint c = bcnt[b];
       plan->ind[b][0] = c > 0u ? gx : 0u;
@@ -298,15 +309,16 @@ struct TfMoePlan {
       plan->ind[b][3] = 0u;
       acc += c;
     }
-    uint cur[6] = { boff[0], boff[1], boff[2], boff[3], boff[4], boff[5] };
-    for (uint j = 0u; j < nj; ++j) {
-      const uint dst = cur[bkt_arr[j]]++;
-      const uint c = cnt_arr[j];
-      plan->jobs[dst].expert = ex_arr[j];
-      plan->jobs[dst].count = c;
-      TF_FAST_UNROLL
-      for (uint r = 0u; r < 4u; ++r) plan->jobs[dst].rows[r] = (r < c) ? row_arr[j][r] : 0u;
-    }
+    for (uint j = 0u; j < nj; ++j) dst_arr[j] = ushort(cur[bkt_arr[j]]++);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = tid; j < nj; j += 32u) {
+    const uint dst = dst_arr[j];
+    const uint c = cnt_arr[j];
+    plan->jobs[dst].expert = ex_arr[j];
+    plan->jobs[dst].count = c;
+    TF_FAST_UNROLL
+    for (uint r = 0u; r < 4u; ++r) plan->jobs[dst].rows[r] = (r < c) ? row_arr[j][r] : 0u;
   }
 }
 
