@@ -9,6 +9,53 @@
 
 # TensorFold
 
+> **Fork notice (`SynnJJ/TensorFold` — branch `dsv41-exl3-fp8dense-m5ultra`, based on upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) v1.4.3, Apache 2.0):**
+> This fork adds Apple Silicon (M5 Ultra) Metal optimizations for running [`SynnJJ/DeepSeek-V4.1-Flash-1214-EXL3-3.2bpw-M5Ultra`](https://huggingface.co/SynnJJ/DeepSeek-V4.1-Flash-1214-EXL3-3.2bpw-M5Ultra) at **88–92 tok/s average in live Claude Code sessions** (up to **107 tok/s** on short code, **84 tok/s** at 100K+ context).
+>
+> ### What's added in this branch
+> - **EXL3 Metal speedups (`H=7` / `H=16`, NAX, `Aligned4`, batched `wo_a`/shared, standalone Engram)**
+> - **Native MTP / DSpark validation on EXL3** + opt-in **Metal rejection sampling (`TF_DSV41_REJECT_SAMPLE=1`)** with causal depth and shared early picks (`reject.zig`, `reject.metal`)
+> - **Mixed EXL3 + Native FP8-Dense decode hybrid (`fp8k-c`):** loads DeepSeek's original `F8_E4M3` + `E8M0` dense/shared/Engram projections (`model-fp8dense.safetensors`) alongside EXL3 routed experts, paired with an MoE execution plan, FP8 2–4 & 5–8 row Metal kernels, indexer MMA, split top-512, and fused decode stages
+>
+> ### Build `tensorfold-dsv41` on macOS (Apple Silicon)
+> Requires **exact Zig `0.17.0`** (`.zig-version`; newer versions such as `0.17.1` are rejected by `build.zig`) and Xcode Metal toolchain:
+> ```sh
+> git clone https://github.com/SynnJJ/TensorFold.git
+> cd TensorFold
+> zig build dsv41-metal-serve
+> # Binary installed at: ./zig-out/bin/tensorfold-dsv41
+> ```
+>
+> ### Recommended Launch (256 GB Mac Studio, Headless / Dedicated Server)
+> ```sh
+> # Raise Metal wired limit to 237 GiB (recommended for headless 128K–256K serving)
+> sudo sysctl iogpu.wired_limit_mb=242688
+>
+> TF_EXPERIMENTAL=deepseek \
+> TF_EXL3_PREFILL_TENSOROPS=1 \
+> TF_DSV41_CSA2_SGMM=1 \
+> TF_DSV41_CALIB=zig \
+> TF_EXL3_NARROW_N=32768 \
+> TF_DSV41_ENGRAM_CACHE=2097152 \
+> TF_DSV41_ENGRAM_READERS=32 \
+> TF_DSV41_HYBRID_SPARK=0 \
+> TF_DSV41_DSPARK_BLOCK=5 \
+> TF_DSV41_REJECT_SAMPLE=1 \
+> TF_DSV41_SAMPLED_CAL=1 \
+> ./zig-out/bin/tensorfold-dsv41 serve /path/to/DeepSeek-V4.1-Flash-1214-EXL3-3.2bpw-M5Ultra \
+>   --name DeepSeek-V4.1-Flash-1214 \
+>   --host 0.0.0.0 --port 8888 \
+>   --context 262144 --parallel 2 --max-tokens 32768 \
+>   --temperature 1.0 --top-p 1.0 --top-k 0 \
+>   --thinking --thinking-reserve 49152 --thinking-budget 24576 \
+>   --loop-guard --prompt-cache-gib 4 --keep-warm 86400 \
+>   --vision --vision-image-tokens 16384 --vision-max-images 32 \
+>   --dashboard --no-update-check
+> ```
+> See the [model card on Hugging Face](https://huggingface.co/SynnJJ/DeepSeek-V4.1-Flash-1214-EXL3-3.2bpw-M5Ultra) for full benchmarks, gameplay comparison video, and desktop-shared wired-limit settings.
+
+---
+
 TensorFold serves language models from a Zig binary on Apple Silicon, NVIDIA and AMD GPUs.
 The engine reads checkpoints, tokenizes requests and runs Metal, CUDA or HIP kernels directly.
 Serving needs no Python or MLX installation.
