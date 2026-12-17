@@ -48,10 +48,7 @@ test "prepared: a release key moves with its resolved cuts, even at the same sha
 const a = std.testing.allocator;
 const io = std.testing.io;
 const t = std.testing;
-const env = struct {
-    extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-    extern "c" fn unsetenv([*:0]const u8) c_int;
-};
+const env = @import("prepared_env_test.zig");
 const config_json = @embedFile("fixtures/config.json");
 pub const fixture_key: Key = .{ .rank = 0, .world = 1, .o_groups = 8, .blocks = &.{0}, .dspark = false };
 
@@ -251,35 +248,30 @@ test "prepared-only: changed builder digest or manifest identity fails closed" {
 }
 
 test "prepared-only: actual environment defaults off and explicit zero ignores the selector and directory" {
-    defer _ = env.unsetenv("TF_DSV41_PREPARED_ONLY");
-    defer _ = env.unsetenv("TF_DSV41_PREPARED_KEY");
-    defer _ = env.unsetenv("TF_DSV41_PREPARED");
-    _ = env.unsetenv("TF_DSV41_PREPARED_ONLY");
+    var scope = try env.Scope.init();
+    defer scope.deinit();
     try t.expect(!try only.enabled());
-    _ = env.setenv("TF_DSV41_PREPARED", "missing-prepared", 1);
-    _ = env.setenv("TF_DSV41_PREPARED_KEY", "invalid", 1);
+    try env.set("TF_DSV41_PREPARED", "missing-prepared");
+    try env.set("TF_DSV41_PREPARED_KEY", "invalid");
     try t.expect(try only.fromEnv(a, io, 0, 1, false) == null);
-    _ = env.setenv("TF_DSV41_PREPARED_ONLY", "0", 1);
+    try env.set("TF_DSV41_PREPARED_ONLY", "0");
     try t.expect(try only.fromEnv(a, io, 0, 1, true) == null);
-    _ = env.setenv("TF_DSV41_PREPARED_ONLY", "2", 1);
+    try env.set("TF_DSV41_PREPARED_ONLY", "2");
     try t.expectError(error.InvalidEnvironment, only.enabled());
 }
 
 test "prepared-only: actual write and boot environment works after source deletion with VERIFY zero" {
-    defer _ = env.unsetenv("TF_DSV41_PREPARED_ONLY");
-    defer _ = env.unsetenv("TF_DSV41_PREPARED_KEY");
-    defer _ = env.unsetenv("TF_DSV41_PREPARED");
-    defer _ = env.unsetenv("TF_DSV41_PREPARED_WRITE");
-    defer _ = env.unsetenv("TF_DSV41_PREPARED_VERIFY");
+    var scope = try env.Scope.init();
+    defer scope.deinit();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
     const sentinel = try a.dupeSentinel(u8, root, 0);
     defer a.free(sentinel);
-    _ = env.setenv("TF_DSV41_PREPARED", sentinel, 1);
-    _ = env.setenv("TF_DSV41_PREPARED_WRITE", "1", 1);
-    _ = env.setenv("TF_DSV41_PREPARED_VERIFY", "0", 1);
+    try env.set("TF_DSV41_PREPARED", sentinel);
+    try env.set("TF_DSV41_PREPARED_WRITE", "1");
+    try env.set("TF_DSV41_PREPARED_VERIFY", "0");
     const dir = try checkpoint(&tmp);
     defer a.free(dir);
     var p = try pack_mod.Pack.open(a, io, dir);
@@ -293,8 +285,8 @@ test "prepared-only: actual write and boot environment works after source deleti
     const hex = try a.dupeSentinel(u8, folderHex(&cache), 0);
     defer a.free(hex);
     try tmp.dir.deleteTree(io, "checkpoint");
-    _ = env.setenv("TF_DSV41_PREPARED_ONLY", "1", 1);
-    _ = env.setenv("TF_DSV41_PREPARED_KEY", hex, 1);
+    try env.set("TF_DSV41_PREPARED_ONLY", "1");
+    try env.set("TF_DSV41_PREPARED_KEY", hex);
     var boot = (try only.fromEnv(a, io, 0, 1, false)).?;
     defer boot.deinit();
     try t.expectEqualSlices(u8, &cache.pack_digest, &try packIdentity(io, &boot.pack, &boot.cache));
@@ -302,7 +294,7 @@ test "prepared-only: actual write and boot environment works after source deleti
     defer loaded.deinit();
     try t.expect(try boot.cache.get(&loaded, "top", expected.out.items));
     try t.expectError(error.PreparedStageUnsupported, only.fromEnv(a, io, 0, 1, true));
-    _ = env.unsetenv("TF_DSV41_PREPARED");
+    try env.unset("TF_DSV41_PREPARED");
     try t.expectError(error.PreparedDirectoryRequired, only.fromEnv(a, io, 0, 1, false));
     var changed = fixture_key;
     changed.blocks = &.{1};

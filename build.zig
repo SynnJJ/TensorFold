@@ -77,7 +77,8 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/verify_sink_host.zig").steps(b);
     @import("zig/build/lane_status_host.zig").steps(b);
     @import("zig/build/cache_replay.zig").steps(b);
-    @import("zig/build/dsv41_shared.zig").steps(b);
+    const requested_optimize = b.option(std.builtin.OptimizeMode, "optimize", "debug, safe, fast or small (default fast)");
+    @import("zig/build/dsv41_shared.zig").steps(b, requested_optimize orelse .debug);
     @import("zig/build/dsv41_cuda.zig").steps(b);
     @import("zig/build/dsv41_state.zig").steps(b);
     @import("zig/build/dsv41_handoff.zig").steps(b);
@@ -103,7 +104,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "slide_test_hooks", slide_test_hooks);
     // One shared module: every consumer imports the same instance, so no compilation sees two roots for one file.
     const build_options_module = build_options.createModule();
-    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "debug, safe, fast or small (default fast)") orelse .fast;
+    const optimize = requested_optimize orelse .fast;
     // Nemotron's draft vocabulary (zig/src/families/nemotron/draft_ids.txt), for every backend
     const ids_files = b.addWriteFiles();
     _ = ids_files.addCopyFile(b.path("zig/src/families/nemotron/draft_ids.txt"), "draft_ids.txt");

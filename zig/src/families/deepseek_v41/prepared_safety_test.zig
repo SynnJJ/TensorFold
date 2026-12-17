@@ -10,10 +10,7 @@ const names = @import("names.zig");
 const a = std.testing.allocator;
 const t = std.testing;
 const io = std.testing.io;
-const env = struct {
-    extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-    extern "c" fn unsetenv([*:0]const u8) c_int;
-};
+const env = @import("prepared_env_test.zig");
 
 fn manifest(c: *const prepared.Cache) !std.json.Parsed(only.Manifest) {
     const path = try std.fs.path.join(a, &.{ c.root, "manifest.json" });
@@ -176,11 +173,28 @@ test "prepared safety: published BF16 and F16 float projections admit after remo
     }
 }
 
+fn legacyFolderHex() [64]u8 {
+    // Freeze the pre-prepared-only key algorithm, while hashing the current builders as the base does.
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("TFDSV41P\x02\x00\x00\x00");
+    inline for (.{
+        "named.zig",      "plan.zig",  "partition.zig",    "stage.zig",         "pack.zig",          "pack_read.zig",
+        "projection.zig", "names.zig", "plan_release.zig", "stage_release.zig", "release_shard.zig",
+    }) |file| h.update(@embedFile(file));
+    h.update(@import("core").exl3_layout.source_bytes);
+    h.update(@import("core").exl3_prepare.source_bytes);
+    h.update(&@as([32]u8, @splat(7)));
+    for ([_]u32{ 0, 1, 8, 0, 1, 0, 8, 0 }) |word| {
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bytes, word, .little);
+        h.update(&bytes);
+    }
+    return std.fmt.bytesToHex(h.finalResult(), .lower);
+}
+
 test "prepared safety: ordinary cache caller preserves the base folder and tolerates publication failures" {
-    defer _ = env.unsetenv("TF_DSV41_PREPARED_ONLY");
-    defer _ = env.unsetenv("TF_DSV41_PREPARED");
-    defer _ = env.unsetenv("TF_DSV41_PREPARED_WRITE");
-    defer _ = env.unsetenv("TF_DSV41_PREPARED_VERIFY");
+    var scope = try env.Scope.init();
+    defer scope.deinit();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -193,12 +207,12 @@ test "prepared safety: ordinary cache caller preserves the base folder and toler
     defer p.deinit();
     var baseline = try prepared.Cache.open(a, io, root, @splat(7), fixture.fixture_key, false, false);
     defer baseline.deinit();
-    try t.expectEqualStrings("1b67a6f395454b7a68271eda34fde19d0fb49044fd8739fdbada0639a49dc231", std.fs.path.basename(std.fs.path.dirname(baseline.root).?));
-    _ = env.setenv("TF_DSV41_PREPARED", sentinel, 1);
-    _ = env.setenv("TF_DSV41_PREPARED_WRITE", "1", 1);
-    _ = env.setenv("TF_DSV41_PREPARED_VERIFY", "0", 1);
+    try t.expectEqualStrings(&legacyFolderHex(), std.fs.path.basename(std.fs.path.dirname(baseline.root).?));
+    try env.set("TF_DSV41_PREPARED", sentinel);
+    try env.set("TF_DSV41_PREPARED_WRITE", "1");
+    try env.set("TF_DSV41_PREPARED_VERIFY", "0");
     for (0..2) |explicit_zero| {
-        if (explicit_zero == 0) _ = env.unsetenv("TF_DSV41_PREPARED_ONLY") else _ = env.setenv("TF_DSV41_PREPARED_ONLY", "0", 1);
+        if (explicit_zero == 0) try env.unset("TF_DSV41_PREPARED_ONLY") else try env.set("TF_DSV41_PREPARED_ONLY", "0");
         var c = (try prepared.Cache.fromEnv(a, io, &p, fixture.fixture_key)).?;
         defer c.deinit();
         var images = try fixture.images(&p);
@@ -350,15 +364,16 @@ test "prepared safety: geometry, ranges, dtypes, dimensions and file truncation 
 }
 
 test "prepared safety: marker snapshots resist writes and truncation and direct reads keep the codebook" {
-    defer _ = env.unsetenv("TF_LOAD_DIRECT");
+    var scope = try env.Scope.init();
+    defer scope.deinit();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
     var c = try fixture.publish(&tmp, root, fixture.fixture_key);
     defer c.deinit();
-    for ([_][*:0]const u8{ "0", "1" }) |direct| {
-        _ = env.setenv("TF_LOAD_DIRECT", direct, 1);
+    for ([_][:0]const u8{ "0", "1" }) |direct| {
+        try env.set("TF_LOAD_DIRECT", direct);
         var boot = try only.open(a, io, root, 0, 1, null);
         defer boot.deinit();
         const linux = std.os.linux;
