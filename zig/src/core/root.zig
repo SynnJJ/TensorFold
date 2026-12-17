@@ -3,6 +3,7 @@ pub const stall_timeout = @import("stall_timeout.zig");
 
 pub const startup_receipt = @import("profile").startup_receipt;
 pub const benchmark_group = @import("benchmark_group.zig");
+pub const metal_vm = @import("metal_vm/root.zig");
 pub const chunked_write = @import("chunked_write.zig");
 pub const weight_only = @import("weight_only.zig");
 pub const profile = @import("profile");
@@ -133,6 +134,7 @@ pub const cuda_vmm_sleep = @import("cuda_vmm_sleep.zig");
 pub const cuda_vmm_sleep_cuda = @import("cuda_vmm_sleep_cuda.zig");
 
 test {
+    _ = metal_vm;
     _ = rope_words;
     _ = nanbeige43;
     _ = sparse_index;
