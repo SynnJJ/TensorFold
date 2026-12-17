@@ -74,37 +74,58 @@ fn named(l: *Loader, buf: []u8, block: []const u8, suffix: []const u8, k: u32, n
     return group(l, try std.fmt.bufPrint(buf, "{s}.{s}", .{ block, suffix }), k, n);
 }
 
+/// A dense group a lean mixed pack leaves out (its FP8 linear runs instead): K = N = 0, never dispatched.
+pub const absent: Placed = .{ .trellis = .{ .off = 0 }, .su = .{ .off = 0 }, .sv = .{ .off = 0 }, .marker = null, .book = .mul1, .k = 0, .n = 0, .halves = 0, .signs = false };
+
+/// Whether `block` is a lean mixed layer: the release's FP8 dense linears present, their EXL3 copies left out.
+pub fn lean(l: *Loader, block: []const u8) bool {
+    var buf: [160]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "{s}.attn.wq_a.trellis", .{block}) catch return false;
+    return weights.hasReleaseDense(l.pack, block) and !l.pack.has(name);
+}
+
+/// A dense group, or `absent` on a lean layer.
+fn denseNamed(l: *Loader, buf: []u8, block: []const u8, suffix: []const u8, k: u32, n: u32, skip: bool) !Placed {
+    return if (skip) absent else named(l, buf, block, suffix, k, n);
+}
+
 /// Layer `layer`'s trellis groups under `block`, each against the config's K x N; `experts` is the caller's to free.
 pub fn place(l: *Loader, a: std.mem.Allocator, block: []const u8, c: *const Config, layer: u32) !Places {
     if (c.o_groups > lane.max_groups) return error.UnsupportedShape;
     var nb: [160]u8 = undefined;
     const kg = c.heads / c.o_groups * c.head_dim;
     const W = c.expert_width;
+    const skip = lean(l, block);
+    if (layer == 0 or layer == 39) std.log.scoped(.dsv41).info("lean check {s}: release dense {}, skip EXL3 dense {}", .{ block, weights.hasReleaseDense(l.pack, block), skip });
     var d: Dense(Placed) = .{
-        .wq_a = try named(l, &nb, block, "attn.wq_a", c.hidden, c.q_lora),
-        .wkv = try named(l, &nb, block, "attn.wkv", c.hidden, c.head_dim),
-        .wq_b = try named(l, &nb, block, "attn.wq_b", c.q_lora, c.heads * c.head_dim),
+        .wq_a = try denseNamed(l, &nb, block, "attn.wq_a", c.hidden, c.q_lora, skip),
+        .wkv = try denseNamed(l, &nb, block, "attn.wkv", c.hidden, c.head_dim, skip),
+        .wq_b = try denseNamed(l, &nb, block, "attn.wq_b", c.q_lora, c.heads * c.head_dim, skip),
         .wo_a = @splat(null),
-        .wo_b = try named(l, &nb, block, "attn.wo_b", c.o_groups * c.o_lora, c.hidden),
+        .wo_b = try denseNamed(l, &nb, block, "attn.wo_b", c.o_groups * c.o_lora, c.hidden, skip),
         .comp_wkv = null,
         .comp_wgate = null,
         .ix_wk = null,
         .ix_wq_b = null,
         .shared = .{
-            try named(l, &nb, block, "ffn.shared_experts.w1", c.hidden, W),
-            try named(l, &nb, block, "ffn.shared_experts.w2", W, c.hidden),
-            try named(l, &nb, block, "ffn.shared_experts.w3", c.hidden, W),
+            try denseNamed(l, &nb, block, "ffn.shared_experts.w1", c.hidden, W, skip),
+            try denseNamed(l, &nb, block, "ffn.shared_experts.w2", W, c.hidden, skip),
+            try denseNamed(l, &nb, block, "ffn.shared_experts.w3", c.hidden, W, skip),
         },
         .engram_wkv = null,
     };
-    for (d.wo_a[0..c.o_groups], 0..) |*g, gi| g.* = try group(l, try std.fmt.bufPrint(&nb, "{s}.attn.wo_a.slice.{d}", .{ block, gi }), kg, c.o_lora);
-    if (c.isKvSource(layer)) {
+    if (!skip) {
+        for (d.wo_a[0..c.o_groups], 0..) |*g, gi| {
+            g.* = try group(l, try std.fmt.bufPrint(&nb, "{s}.attn.wo_a.slice.{d}", .{ block, gi }), kg, c.o_lora);
+        }
+    }
+    if (!skip and c.isKvSource(layer)) {
         d.comp_wkv = try named(l, &nb, block, "attn.compressor.wkv", c.hidden, c.head_dim);
         if (c.compressRatio(layer) > 1) d.comp_wgate = try named(l, &nb, block, "attn.compressor.wgate", c.hidden, c.head_dim);
         d.ix_wk = try named(l, &nb, block, "attn.indexer.wk", c.head_dim, c.index_dim);
     }
-    if (c.isIndexSource(layer)) d.ix_wq_b = try named(l, &nb, block, "attn.indexer.wq_b", c.q_lora, c.index_heads * c.index_dim);
-    if (c.isEngram(layer)) d.engram_wkv = try named(l, &nb, block, "engram.wkv", c.hashCols() * c.engram_head_dim, (c.hc_mult + 1) * c.hidden);
+    if (!skip and c.isIndexSource(layer)) d.ix_wq_b = try named(l, &nb, block, "attn.indexer.wq_b", c.q_lora, c.index_heads * c.index_dim);
+    if (!skip and c.isEngram(layer)) d.engram_wkv = try named(l, &nb, block, "engram.wkv", c.hashCols() * c.engram_head_dim, (c.hc_mult + 1) * c.hidden);
     const ex = try a.alloc([3]Placed, c.expertsOf(layer).count);
     errdefer a.free(ex);
     for (ex, 0..) |*e, i| {
@@ -195,8 +216,11 @@ pub fn finish(p: Places, arena: mtl.Buffer, table: mtl.Buffer) !Layer {
             wg += 1;
         } else break;
     }
-    all[3 * count + lane.max_groups] = try x3.descriptor(d.shared[0]);
-    all[3 * count + lane.max_groups + 1] = try x3.descriptor(d.shared[2]);
+    const has_shared = p.dense.shared[0].k != 0; // a lean layer's shared expert runs as FP8
+    if (has_shared) {
+        all[3 * count + lane.max_groups] = try x3.descriptor(d.shared[0]);
+        all[3 * count + lane.max_groups + 1] = try x3.descriptor(d.shared[2]);
+    }
     const one = count * @sizeOf(Descriptor);
     const wo_off = 3 * one;
     const sgu_off = (3 * count + lane.max_groups) * @sizeOf(Descriptor);
@@ -205,7 +229,7 @@ pub fn finish(p: Places, arena: mtl.Buffer, table: mtl.Buffer) !Layer {
         .experts = .{ .gate = .{ .buf = table }, .up = .{ .buf = table, .off = one }, .down = .{ .buf = table, .off = 2 * one }, .count = @intCast(count) },
         .wo_a_desc = if (wg > 0) x3.View{ .buffer = table, .offset = wo_off } else null,
         .wo_a_groups = wg,
-        .shared_gu_desc = x3.View{ .buffer = table, .offset = sgu_off },
+        .shared_gu_desc = if (has_shared) x3.View{ .buffer = table, .offset = sgu_off } else null,
     };
 }
 

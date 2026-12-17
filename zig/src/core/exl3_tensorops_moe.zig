@@ -1,4 +1,4 @@
-//! Opt-in Metal 4 grouped EXL3 MoE: a GPU plan over disk-native descriptors, five buckets, act_quant and combine.
+//! Opt-in Metal 4 grouped EXL3 MoE: a GPU plan over disk-native descriptors, six buckets, act_quant and combine.
 const std = @import("std");
 const mtl = @import("metal");
 const sources = @import("kernel_sources");
@@ -50,7 +50,7 @@ pub const Tile = extern struct {
     x_rot_tile_idx: u32,
 };
 
-/// The GPU plan's exact layout: slot order, 16-row tiles, five bucket lists and six indirect argument blocks.
+/// The GPU plan's exact layout: slot order, 16-row tiles, six bucket lists and both orientations of the indirect grids.
 pub const Plan = extern struct {
     offsets: [max_experts + 1]u32,
     order: [max_slots]u32,
@@ -59,6 +59,7 @@ pub const Plan = extern struct {
     ind: [7][4]u32,
     total_tiles: u32,
     bucket_tiles: [6]u32,
+    reverse_ind: [7][4]u32,
 };
 
 pub const PlanArgs = extern struct { slots: u32, experts: u32, k: u32, n: u32 };
@@ -69,7 +70,7 @@ pub const CombineArgs = extern struct { rows: u32, n: u32, picks: u32, experts: 
 
 comptime {
     if (@sizeOf(Tile) != 16) @compileError("TfExl3ToMoeTile ABI moved");
-    if (@sizeOf(Plan) != 191120) @compileError("TfExl3ToMoePlan ABI moved");
+    if (@sizeOf(Plan) != 191232) @compileError("TfExl3ToMoePlan ABI moved");
     if (@sizeOf(PlanArgs) != 16 or @sizeOf(RotArgs) != 24) @compileError("MoE scalar ABI moved");
     if (@sizeOf(GemmArgs) != 12 or @sizeOf(SwigluArgs) != 20 or @sizeOf(CombineArgs) != 20) @compileError("MoE epilogue ABI moved");
 }
@@ -91,7 +92,7 @@ pub const Call = struct {
     has_shared: bool = false,
 };
 
-/// True for shapes the lane's plan and five width buckets can carry; descriptors must hold h4/h6/h8/h10/h12.
+/// True for shapes the lane's plan and six width buckets can carry; descriptors must hold h4/h6/h7/h8/h10/h12.
 pub fn supports(c: Call) bool {
     if (c.rows < 16 or c.experts == 0 or c.experts > max_experts) return false;
     if (c.picks == 0 or c.picks > max_picks) return false;
@@ -100,7 +101,7 @@ pub fn supports(c: Call) bool {
     return true;
 }
 
-/// True when every one of `count` descriptors names a width the five buckets decode; a short or odd view is refused.
+/// True when every one of `count` descriptors names a width the six buckets decode; a short or odd view is refused.
 pub fn descriptorsSupported(desc: x3.View, count: u32) bool {
     if (count == 0 or count > max_experts) return false;
     const bytes = @as(usize, count) * @sizeOf(x3.ExpertDescriptor);
@@ -114,11 +115,50 @@ pub fn descriptorsSupported(desc: x3.View, count: u32) bool {
     return true;
 }
 
+const LaunchTraits = struct {
+    mul1_f16: bool = true,
+    reuse: bool = true,
+};
+
+/// All three tables are CPU-resident and immutable during a launch. Plan
+/// buckets depend only on width. Rotation and GEMM still bind their own scales.
+fn launchTraits(tables: [3]x3.View, count: u32) !LaunchTraits {
+    if (count == 0 or count > max_experts) return error.InvalidMoeExperts;
+    var traits: LaunchTraits = .{};
+    var gate: []const x3.ExpertDescriptor = undefined;
+    for (tables, 0..) |desc, index| {
+        try x3.check(desc, count * @sizeOf(x3.ExpertDescriptor), @alignOf(x3.ExpertDescriptor));
+        const ptr: [*]const x3.ExpertDescriptor = @ptrCast(@alignCast(desc.buffer.contents() + desc.offset));
+        if (index == 0) gate = ptr[0..count];
+        for (ptr[0..count], gate) |d, g| {
+            if (d.codebook != @backingInt(x3.format.Codebook.mul1) or d.suh_signs != 0 or d.svh_signs != 0) traits.mul1_f16 = false;
+            if (d.halves != g.halves) traits.reuse = false;
+        }
+    }
+    return traits;
+}
+
+fn loadGemms(device: mtl.Device, lib: mtl.Library, suffix: []const u8) ![6]mtl.Pipeline {
+    var gemm: [6]mtl.Pipeline = undefined;
+    var made: usize = 0;
+    errdefer for (0..made) |i| gemm[i].deinit();
+    const names = [_][]const u8{ "h4", "h6", "h8", "h10", "h12", "h7" };
+    var name: [64]u8 = undefined;
+    for (names, 0..) |h, bi| {
+        const kernel = try std.fmt.bufPrint(&name, "tf_exl3_to_moe_{s}_bm16{s}", .{ h, suffix });
+        gemm[bi] = try mtl.Pipeline.init(device, lib, kernel, false);
+        made += 1;
+        if (gemm[bi].simdWidth() != 32 or gemm[bi].maxThreads() < 128) return error.UnsupportedExl3Simd;
+    }
+    return gemm;
+}
+
 pub const Pipelines = struct {
     lib: mtl.Library,
     plan: mtl.Pipeline,
     rot_in: mtl.Pipeline,
     gemm: [6]mtl.Pipeline,
+    mul1_f16: [6]mtl.Pipeline,
     swiglu_actq: mtl.Pipeline,
     combine: mtl.Pipeline,
     x_rot: mtl.Buffer,
@@ -140,16 +180,10 @@ pub const Pipelines = struct {
         errdefer plan.deinit();
         const rot_in = try mtl.Pipeline.init(device, lib, "tf_exl3_to_moe_rot_in", false);
         errdefer rot_in.deinit();
-        var gemm: [6]mtl.Pipeline = undefined;
-        var made: usize = 0;
-        errdefer for (0..made) |i| gemm[i].deinit();
-        const names = [_][]const u8{ "h4", "h6", "h8", "h10", "h12", "h7" };
-        var name: [64]u8 = undefined;
-        for (names, 0..) |h, bi| {
-            const kernel = try std.fmt.bufPrint(&name, "tf_exl3_to_moe_{s}_bm16", .{h});
-            gemm[bi] = try mtl.Pipeline.init(device, lib, kernel, false);
-            made += 1;
-        }
+        const gemm = try loadGemms(device, lib, "");
+        errdefer for (gemm) |q| q.deinit();
+        const mul1_f16 = try loadGemms(device, lib, "_mul1_f16");
+        errdefer for (mul1_f16) |q| q.deinit();
         const swiglu_actq = try mtl.Pipeline.init(device, lib, "tf_exl3_to_swiglu_actq", false);
         errdefer swiglu_actq.deinit();
         const combine = try mtl.Pipeline.init(device, lib, "tf_exl3_to_moe_combine", false);
@@ -157,7 +191,7 @@ pub const Pipelines = struct {
         for ([_]mtl.Pipeline{ plan, rot_in, swiglu_actq, combine }) |q| {
             if (q.simdWidth() != 32 or q.maxThreads() < 128) return error.UnsupportedExl3Simd;
         }
-        for (gemm) |q| if (q.simdWidth() != 32 or q.maxThreads() < 128) return error.UnsupportedExl3Simd;
+        if (plan.maxThreads() < 512) return error.UnsupportedExl3Simd;
         const x_rot = try device.buffer(x_rot_bytes, mtl.ResourceOptions.shared);
         errdefer x_rot.deinit();
         const plan_buf = try device.buffer(plan_bytes, mtl.ResourceOptions.shared);
@@ -165,10 +199,11 @@ pub const Pipelines = struct {
         @memset(x_rot.contents()[0..x_rot_bytes], 0);
         @memset(plan_buf.contents()[0..plan_bytes], 0);
         _ = loads.fetchAdd(1, .monotonic);
-        return .{ .lib = lib, .plan = plan, .rot_in = rot_in, .gemm = gemm, .swiglu_actq = swiglu_actq, .combine = combine, .x_rot = x_rot, .plan_buf = plan_buf };
+        return .{ .lib = lib, .plan = plan, .rot_in = rot_in, .gemm = gemm, .mul1_f16 = mul1_f16, .swiglu_actq = swiglu_actq, .combine = combine, .x_rot = x_rot, .plan_buf = plan_buf };
     }
 
     pub fn deinit(p: *Pipelines) void {
+        for (p.mul1_f16) |q| q.deinit();
         for (p.gemm) |q| q.deinit();
         p.plan.deinit();
         p.rot_in.deinit();
@@ -212,7 +247,7 @@ fn encodePlan(p: *const Pipelines, e: mtl.ComputeEncoder, descriptors: x3.View, 
     e.barrier();
 }
 
-fn encodeRot(p: *const Pipelines, e: mtl.ComputeEncoder, x: x3.View, descriptors: x3.View, picks: u32, k: u32, x_stride: u64, per_slot_x: u32) void {
+fn encodeRot(p: *const Pipelines, e: mtl.ComputeEncoder, x: x3.View, descriptors: x3.View, picks: u32, k: u32, x_stride: u64, per_slot_x: u32, grid: usize) void {
     e.setPipeline(p.rot_in);
     e.setBuffer(x.buffer, x.offset, 0);
     e.setBuffer(descriptors.buffer, descriptors.offset, 1);
@@ -222,13 +257,13 @@ fn encodeRot(p: *const Pipelines, e: mtl.ComputeEncoder, x: x3.View, descriptors
     e.setBuffer(order.buffer, order.offset, 3);
     e.setBuffer(p.x_rot, 0, 4);
     e.setValue(RotArgs{ .slots = 0, .picks = picks, .per_slot_x = per_slot_x, .k = k, .x_stride = x_stride }, 5);
-    e.dispatchIndirect(p.plan_buf, ind_off + 6 * 16, .{ .width = 128 });
+    e.dispatchIndirect(p.plan_buf, grid + 6 * 16, .{ .width = 128 });
     e.barrier();
 }
 
-fn encodeGemms(p: *const Pipelines, e: mtl.ComputeEncoder, descriptors: x3.View, y: x3.View, k: u32, n: u32) void {
+fn encodeGemms(p: *const Pipelines, e: mtl.ComputeEncoder, descriptors: x3.View, y: x3.View, k: u32, n: u32, grid: usize, mul1_f16: bool) void {
     for (0..6) |b| {
-        e.setPipeline(p.gemm[b]);
+        e.setPipeline(if (mul1_f16) p.mul1_f16[b] else p.gemm[b]);
         e.setBuffer(descriptors.buffer, descriptors.offset, 0);
         const tiles = bucketView(p, b);
         e.setBuffer(tiles.buffer, tiles.offset, 1);
@@ -237,7 +272,7 @@ fn encodeGemms(p: *const Pipelines, e: mtl.ComputeEncoder, descriptors: x3.View,
         e.setBuffer(p.x_rot, 0, 3);
         e.setBuffer(y.buffer, y.offset, 4);
         e.setValue(GemmArgs{ .k = k, .n = n, .y_stride = n }, 5);
-        e.dispatchIndirect(p.plan_buf, ind_off + b * 16, .{ .width = 128 });
+        e.dispatchIndirect(p.plan_buf, grid + b * 16, .{ .width = 128 });
     }
     e.barrier();
 }
@@ -275,7 +310,7 @@ pub fn noteFallback() void {
     _ = dispatches_moe_fallback.fetchAdd(1, .monotonic);
 }
 
-/// One indirect projection: plan the current descriptors, rotate its rows, and run its five GEMM buckets.
+/// One indirect projection: plan the current descriptors, rotate its rows, and run its six GEMM buckets.
 pub fn encodeProjection(
     p: *const Pipelines,
     e: mtl.ComputeEncoder,
@@ -293,8 +328,8 @@ pub fn encodeProjection(
 ) void {
     const slots = rows * picks_n;
     encodePlan(p, e, descriptors, picks, slots, experts_n, k, n);
-    encodeRot(p, e, x, descriptors, picks_n, k, x_stride, per_slot_x);
-    encodeGemms(p, e, descriptors, y, k, n);
+    encodeRot(p, e, x, descriptors, picks_n, k, x_stride, per_slot_x, ind_off);
+    encodeGemms(p, e, descriptors, y, k, n, ind_off, false);
 }
 
 /// One launch of at most max_rows rows; the caller guarantees its slot count fits the plan.
@@ -322,10 +357,19 @@ pub fn encodeLaunch(
     const eout_bytes = try std.math.mul(usize, slots, @max(@as(usize, c.width) * 2, @as(usize, c.hidden)) * 2);
     try x3.check(act, act_bytes, 2);
     try x3.check(eout, eout_bytes, 2);
-    encodeProjection(p, e, gate_desc, picks, x, eout, c.rows, c.experts, c.picks, c.hidden, c.width, c.hidden, 0);
-    encodeProjection(p, e, up_desc, picks, x, view(eout.buffer, eout.offset + up_off), c.rows, c.experts, c.picks, c.hidden, c.width, c.hidden, 0);
-    encodeSwiglu(p, e, eout, view(eout.buffer, eout.offset + up_off), wts, act, act, slots, c.width, true, false, c.limit);
-    encodeProjection(p, e, down_desc, picks, act, eout, c.rows, c.experts, c.picks, c.width, c.hidden, c.width, 1);
+    const traits = try launchTraits(.{ gate_desc, up_desc, down_desc }, c.experts);
+    const up = view(eout.buffer, eout.offset + up_off);
+    encodePlan(p, e, gate_desc, picks, slots, c.experts, c.hidden, c.width);
+    encodeRot(p, e, x, gate_desc, c.picks, c.hidden, c.hidden, 0, ind_off);
+    encodeGemms(p, e, gate_desc, eout, c.hidden, c.width, ind_off, traits.mul1_f16);
+    if (!traits.reuse) encodePlan(p, e, up_desc, picks, slots, c.experts, c.hidden, c.width);
+    encodeRot(p, e, x, up_desc, c.picks, c.hidden, c.hidden, 0, ind_off);
+    encodeGemms(p, e, up_desc, up, c.hidden, c.width, ind_off, traits.mul1_f16);
+    encodeSwiglu(p, e, eout, up, wts, act, act, slots, c.width, true, false, c.limit);
+    if (!traits.reuse) encodePlan(p, e, down_desc, picks, slots, c.experts, c.width, c.hidden);
+    const down_grid: usize = if (traits.reuse) @offsetOf(Plan, "reverse_ind") else ind_off;
+    encodeRot(p, e, act, down_desc, c.picks, c.width, c.width, 1, down_grid);
+    encodeGemms(p, e, down_desc, eout, c.width, c.hidden, down_grid, traits.mul1_f16);
     encodeCombine(p, e, eout, shared_down, picks, out, c.rows, c.hidden, c.picks, c.experts, c.has_shared);
     _ = dispatches_moe_tensorops.fetchAdd(1, .monotonic);
 }

@@ -534,7 +534,7 @@ pub const Prompt = struct {
         const b = &p.b;
         const call = forward.engramCall(x.c, rows);
         // an EXL3 pack's wkv is a trellis group, the release's an FP8 projection
-        const x3: ?weights.X3Matrix = if (l.x3) |*m| m.m.engram_wkv orelse return error.EngramWeightsMissing else null;
+        const x3: ?weights.X3Matrix = if (pl.fp8Prompt(l, 16)) null else if (l.x3) |*m| m.m.engram_wkv orelse return error.EngramWeightsMissing else null;
         const kn = if (x3) |v| [2]usize{ v.k, v.n } else [2]usize{ w.wkv.k, w.wkv.n };
         if (kn[0] != call.cols * eng.head or kn[1] != call.n) return error.BadEngramShape;
         const st = plus(streams, @as(usize, r0) * 8 * x.c.hidden);

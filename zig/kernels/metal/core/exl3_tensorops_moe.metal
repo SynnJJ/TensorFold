@@ -1,4 +1,4 @@
-// Disk-native grouped EXL3 MoE on Metal 4 tensor units: a GPU plan, tiled rotations, five buckets, fused act.
+// Disk-native grouped EXL3 MoE on Metal 4 tensor units: a GPU plan, tiled rotations, six buckets, fused act.
 #include <metal_stdlib>
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 #include <metal_tensor>
@@ -30,6 +30,7 @@ struct TfExl3ToMoePlan {
   uint ind[7][4];
   uint total_tiles;
   uint bucket_tiles[6];
+  uint reverse_ind[7][4];
 };
 
 struct TfExl3ToMoePlanArgs {
@@ -56,7 +57,7 @@ struct TfExl3ToMoeCombineArgs {
 
 static_assert(sizeof(TfExl3Expert) == 72, "TfExl3Expert ABI mismatch");
 static_assert(sizeof(TfExl3ToMoeTile) == 16, "MoE tile ABI mismatch");
-static_assert(sizeof(TfExl3ToMoePlan) == 191120, "MoE plan ABI mismatch");
+static_assert(sizeof(TfExl3ToMoePlan) == 191232, "MoE plan ABI mismatch");
 
 inline float tf_exl3_to_moe_scale(const device ushort* p, uint i, uint signs) {
   if (signs != 0u) return ((p[i / 16u] >> (i % 16u)) & 1u) ? -1.0f : 1.0f;
@@ -102,74 +103,84 @@ inline uint tf_exl3_to_moe_bucket(uint halves) {
   return 6u;
 }
 
-// One thread orders the slots, builds the 16-row tiles and writes both the flat rotation list and five bucket lists.
+// Split the routes into 24 contiguous ranges of at most 512 slots. One
+// writer per range counts and scatters in slot order. One lane per expert
+// prefixes those counts, then eight scans give the global slot and tile bases.
 [[kernel, max_total_threads_per_threadgroup(512)]] void tf_exl3_to_moe_plan(
     const device uint* routes [[buffer(0)]], const device TfExl3Expert* descriptors [[buffer(1)]],
     device TfExl3ToMoePlan* plan [[buffer(2)]], constant TfExl3ToMoePlanArgs& a [[buffer(3)]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  if (tid != 0u) return;
-  for (uint e = 0u; e <= a.experts; ++e) plan->offsets[e] = 0u;
-  for (uint s = 0u; s < a.slots; ++s) {
-    const uint ex = routes[s];
-    if (ex < a.experts) plan->offsets[ex + 1u] += 1u;
-  }
-  uint sum = 0u;
-  for (uint e = 0u; e < a.experts; ++e) {
-    const uint count = plan->offsets[e + 1u];
-    plan->offsets[e] = sum;
-    sum += count;
-  }
-  plan->offsets[a.experts] = sum;
-  threadgroup uint cursor[512];
-  for (uint e = 0u; e < a.experts; ++e) cursor[e] = plan->offsets[e];
-  for (uint s = 0u; s < a.slots; ++s) {
-    const uint ex = routes[s];
-    if (ex < a.experts) plan->order[cursor[ex]++] = s;
-  }
-  uint bucket_counts[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-  for (uint e = 0u; e < a.experts; ++e) {
-    const uint count = plan->offsets[e + 1u] - plan->offsets[e];
-    if (count == 0u) continue;
-    const uint b = tf_exl3_to_moe_bucket(descriptors[e].halves);
-    if (b >= 6u) continue;
-    bucket_counts[b] += (count + 15u) / 16u;
-  }
-  uint total = 0u;
-  for (uint b = 0u; b < 6u; ++b) {
-    total += bucket_counts[b];
-    plan->bucket_tiles[b] = bucket_counts[b];
-  }
-  uint bucket_cursor[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-  uint flat_idx = 0u;
-  for (uint e = 0u; e < a.experts; ++e) {
-    const uint count = plan->offsets[e + 1u] - plan->offsets[e];
-    if (count == 0u) continue;
-    const uint b = tf_exl3_to_moe_bucket(descriptors[e].halves);
-    if (b >= 6u) continue;
-    const uint tiles = (count + 15u) / 16u;
-    for (uint t = 0u; t < tiles; ++t) {
-      TfExl3ToMoeTile tile;
-      tile.expert_id = e;
-      tile.slot_start = plan->offsets[e] + t * 16u;
-      tile.tile_rows = min(16u, count - t * 16u);
-      tile.x_rot_tile_idx = flat_idx;
-      plan->flat[flat_idx] = tile;
-      plan->buckets[b][bucket_cursor[b]++] = tile;
-      flat_idx += 1u;
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint tid = sg * 32u + lane;
+  threadgroup uint sums[8][16];
+  // Odd stride keeps adjacent ranges on distinct banks.
+  threadgroup ushort ranges[24][513];
+  const uint span = (a.slots + 23u) / 24u;
+  const uint begin = tid * span, end = min(begin + span, a.slots);
+  for (uint r = 0u; r < 24u; ++r) ranges[r][tid] = 0;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 24u) {
+    for (uint s = begin; s < end; ++s) {
+      const uint e = routes[s];
+      if (e < a.experts) ++ranges[tid][e];
     }
   }
-  plan->total_tiles = flat_idx;
-  plan->ind[6][0] = a.k / 128u;
-  plan->ind[6][1] = flat_idx * 4u;
-  plan->ind[6][2] = 1u;
-  plan->ind[6][3] = 0u;
-  for (uint b = 0u; b < 6u; ++b) {
-    plan->ind[b][0] = a.n / 128u;
-    plan->ind[b][1] = bucket_counts[b];
-    plan->ind[b][2] = 1u;
-    plan->ind[b][3] = 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint count = 0u;
+  for (uint r = 0u; r < 24u; ++r) {
+    const uint n = ranges[r][tid];
+    ranges[r][tid] = ushort(count);
+    count += n;
+  }
+  const uint bucket = count ? tf_exl3_to_moe_bucket(descriptors[tid].halves) : 6u;
+  const uint tiles = bucket < 6u ? (count + 15u) / 16u : 0u;
+  uint prefix[8];
+  for (uint i = 0u; i < 8u; ++i) {
+    const uint v = i == 0u ? count : (i == 1u || i == bucket + 2u ? tiles : 0u);
+    prefix[i] = simd_prefix_exclusive_sum(v);
+    if (lane == 31u) sums[i][sg] = prefix[i] + v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < 8u) {
+    const uint v = lane < 16u ? sums[sg][lane] : 0u;
+    const uint base = simd_prefix_exclusive_sum(v);
+    if (lane < 16u) sums[sg][lane] = base;
+    if (lane == 16u) {
+      if (sg == 0u) {
+        plan->offsets[a.experts] = base;
+      } else {
+        const uint b = sg == 1u ? 6u : sg - 2u;
+        if (b == 6u) plan->total_tiles = base;
+        else plan->bucket_tiles[b] = base;
+        const uint height = b == 6u ? base * 4u : base;
+        plan->ind[b][0] = (b == 6u ? a.k : a.n) / 128u;
+        plan->reverse_ind[b][0] = (b == 6u ? a.n : a.k) / 128u;
+        plan->ind[b][1] = plan->reverse_ind[b][1] = height;
+        plan->ind[b][2] = plan->reverse_ind[b][2] = 1u;
+        plan->ind[b][3] = plan->reverse_ind[b][3] = 0u;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint start = prefix[0] + sums[0][sg];
+  if (tid < a.experts) plan->offsets[tid] = start;
+  for (uint r = 0u; r < 24u; ++r) ranges[r][tid] += ushort(start);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 24u) {
+    for (uint s = begin; s < end; ++s) {
+      const uint e = routes[s];
+      if (e < a.experts) plan->order[ranges[tid][e]++] = s;
+    }
+  }
+  if (!tiles) return;
+  const uint flat = prefix[1] + sums[1][sg];
+  const uint first = prefix[2u + bucket] + sums[2u + bucket][sg];
+  for (uint t = 0u; t < tiles; ++t) {
+    const TfExl3ToMoeTile tile = { tid, start + t * 16u, min(16u, count - t * 16u), flat + t };
+    plan->flat[flat + t] = tile;
+    plan->buckets[bucket][first + t] = tile;
   }
 }
+
 
 // Indirect rotation: each flat tile's four threadgroups cover its 16 rows, four a threadgroup.
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_exl3_to_moe_rot_in(
@@ -275,7 +286,7 @@ inline void tf_exl3_to_moe_unpack_h7(const device uchar* tile, uint lane, uint c
 #undef TF_EXL3_TO_MOE_W7
 }
 
-template <uint H>
+template <uint H, bool Mul1F16>
 inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, const device TfExl3ToMoeTile* tiles,
                                      const device uint* order, device half* x_rot, device bfloat* y,
                                      constant TfExl3ToMoeGemmArgs& a, threadgroup half* wt, threadgroup float* red,
@@ -285,6 +296,7 @@ inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, con
   const TfExl3ToMoeTile tile = tiles[tg.y];
   const device TfExl3Expert& d = descriptors[tile.expert_id];
   const uint aligned4 = ((ulong(d.trellis) | d.tile_k_stride | d.tile_n_stride) & 3ul) == 0ul ? 1u : 0u;
+  const uint codebook = Mul1F16 ? 2u : d.codebook;
   const uint bn = tg.x, n_half = sg >> 1, k_half = sg & 1u;
   const uint x_base = tile.x_rot_tile_idx * 16u;
   threadgroup half* wt_sg = wt + sg * 1024u;
@@ -301,8 +313,8 @@ inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, con
     for (uint kt = 0u; kt < 4u; ++kt) {
       const uint tile_n = bn * 8u + n_half * 4u + (lane >> 3);
       const device uchar* tb = d.trellis + ulong(bk * 8u + k_half * 4u + kt) * d.tile_k_stride + ulong(tile_n) * d.tile_n_stride;
-      if (H == 7u) tf_exl3_to_moe_unpack_h7(tb, lane, d.codebook, r0, r8);
-      else tf_exl3_to_moe_unpack<B>(tb, lane, aligned4, d.codebook, r0, r8);
+      if (H == 7u) tf_exl3_to_moe_unpack_h7(tb, lane, codebook, r0, r8);
+      else tf_exl3_to_moe_unpack<B>(tb, lane, aligned4, codebook, r0, r8);
       simdgroup_barrier(mem_flags::mem_threadgroup);
       auto sA = tA.slice<16, 16>(int(bk * 128u + k_half * 64u + kt * 16u), int(x_base));
       op.run(sA, tB, cT);
@@ -340,14 +352,14 @@ inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, con
     tf_exl3_to_moe_hadamard(out_v, lane);
     for (uint q = 0u; q < 4u; ++q) {
       const uint n = bn * 128u + lane + 32u * q;
-      float out = (out_v[q] * 0.08838834764831845f) * tf_exl3_to_moe_scale(d.sv, n, d.sv_signs);
+      float out = (out_v[q] * 0.08838834764831845f) * tf_exl3_to_moe_scale(d.sv, n, Mul1F16 ? 0u : d.sv_signs);
       if (d.has_bias != 0u) out += float(d.bias[n]);
       y[ulong(slot) * a.y_stride + n] = bfloat(out);
     }
   }
 }
 
-#define TF_EXL3_TO_MOE_GEMM(NAME, H)                                                                              \
+#define TF_EXL3_TO_MOE_GEMM(NAME, H, M)                                                                           \
   [[kernel, max_total_threads_per_threadgroup(128)]] void NAME(                                                   \
       const device TfExl3Expert* descriptors [[buffer(0)]], const device TfExl3ToMoeTile* tiles [[buffer(1)]],    \
       const device uint* order [[buffer(2)]], device half* x_rot [[buffer(3)]], device bfloat* y [[buffer(4)]],   \
@@ -355,15 +367,22 @@ inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, con
       uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {                        \
     threadgroup half wt[4096];                                                                                    \
     threadgroup float red[2048];                                                                                  \
-    tf_exl3_to_moe_gemm_impl<H>(descriptors, tiles, order, x_rot, y, a, wt, red, sg, lane, tg);                   \
+    tf_exl3_to_moe_gemm_impl<H, M>(descriptors, tiles, order, x_rot, y, a, wt, red, sg, lane, tg);                \
   }
 
-TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h4_bm16, 4u)
-TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h6_bm16, 6u)
-TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h8_bm16, 8u)
-TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h10_bm16, 10u)
-TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h12_bm16, 12u)
-TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h7_bm16, 7u)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h4_bm16, 4u, false)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h6_bm16, 6u, false)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h8_bm16, 8u, false)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h10_bm16, 10u, false)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h12_bm16, 12u, false)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h7_bm16, 7u, false)
+
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h4_bm16_mul1_f16, 4u, true)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h6_bm16_mul1_f16, 6u, true)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h8_bm16_mul1_f16, 8u, true)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h10_bm16_mul1_f16, 10u, true)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h12_bm16_mul1_f16, 12u, true)
+TF_EXL3_TO_MOE_GEMM(tf_exl3_to_moe_h7_bm16_mul1_f16, 7u, true)
 
 #undef TF_EXL3_TO_MOE_GEMM
 

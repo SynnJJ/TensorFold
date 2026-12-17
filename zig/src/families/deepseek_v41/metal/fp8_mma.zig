@@ -25,7 +25,10 @@ pub const Pipelines = struct {
     units: bool = false,
 
     pub fn load(device: mtl.Device) !Pipelines {
-        return loadSource(device, sources.dsv41.fp8_mma);
+        // TF_DSV41_FP8_PROMPT_EXACT=1: the simdgroup fallback, bit-equal to the decode row kernels; else M5 NAX tiles
+        const exact = if (std.c.getenv("TF_DSV41_FP8_PROMPT_EXACT")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (exact) return loadSource(device, sources.dsv41.fp8_mma);
+        return loadSource(device, "#define TF_DSV41_NAX_QUALIFIED 1\n" ++ sources.dsv41.fp8_mma);
     }
 
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {

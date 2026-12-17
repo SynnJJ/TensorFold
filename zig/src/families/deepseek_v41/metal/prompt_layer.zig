@@ -61,12 +61,21 @@ pub const Px = struct {
     fn proj(x: *const Px, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out: Ref, rows: u32) !void {
         // an EXL3 layer's FP8 fields are empty: a launch that reaches one is refused, never run on them
         if (w.n == 0) return error.UnwiredExl3Projection;
+        if (rows <= pipelines.max_rows) {
+            // a short tail: the decode row kernels (the NAX tiles are 64 rows tall), the bits decode gives these rows
+            const t = pipelines.fp8_tile;
+            const tc: t.Call = .{ .k = w.k, .n = w.n, .rows = rows, .out = .bf16 };
+            if (t.takes(tc, 1)) return t.encode(&x.p.tile, e, cv(t.Ref, in), cv(t.Ref, w.w), cv(t.Ref, w.s), cv(t.Ref, out), tc, .{});
+            const f = pipelines.fp8;
+            const call: f.Call = .{ .k = w.k, .n = w.n, .rows = rows, .split = f.splitOf(w.k), .out = .bf16 };
+            return f.encodeWhole(&x.p.fp8, e, cv(f.Ref, in), cv(f.Ref, w.w), cv(f.Ref, w.s), cv(f.Ref, out), call, .{});
+        }
         try mma.encode(&x.p.mma, e, cv(mma.Ref, in), cv(mma.Ref, w.w), cv(mma.Ref, w.s), cv(mma.Ref, out), .{ .k = w.k, .n = w.n, .rows = rows, .out = .bf16 });
     }
 
     /// A layer's dense linear `f` of `rows` rows: its EXL3 group on an EXL3 pack, else its FP8 projection.
     fn lin(x: *const Px, e: mtl.ComputeEncoder, in: Ref, w: *const weights.Layer, comptime f: ctx_.Lin, out: Ref, rows: u32) !void {
-        if (w.x3) |*m| return x.x3Proj(e, ctx_.exl3Of(m, f) orelse return error.MissingProjection, in, out, rows, false);
+        if (w.x3 != null and !fp8Prompt(w, 1)) return x.x3Proj(e, ctx_.exl3Of(&w.x3.?, f) orelse return error.MissingProjection, in, out, rows, false);
         return x.proj(e, in, ctx_.fp8Of(w, f) orelse return error.MissingProjection, out, rows);
     }
 
@@ -210,7 +219,7 @@ fn attention(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, rows:
 
 /// The release's bf16 linear `f` (comp_wkv, comp_wgate, ix_wk) of `rows` rows, or an EXL3 pack's trellis group of it.
 fn half(x: *const Px, e: mtl.ComputeEncoder, in: Ref, w: *const weights.Layer, comptime f: []const u8, out: Ref, rows: u32, k: u32, n: u32, f32_out: bool) !void {
-    if (w.x3) |*m| return x.x3Proj(e, @field(m.m, f) orelse return error.MissingProjection, in, out, rows, f32_out);
+    if (w.x3 != null and !fp8Prompt(w, 2)) return x.x3Proj(e, @field(w.x3.?.m, f) orelse return error.MissingProjection, in, out, rows, f32_out);
     return x.mv(e, in, @field(w, f) orelse return error.MissingProjection, out, rows, k, n, f32_out);
 }
 
@@ -297,8 +306,8 @@ fn output(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) 
         const in = plus(s.oq, gi * R * kg * 2);
         const out = plus(s.oa, gi * R * ol * 2);
         // an EXL3 pack holds each group of wo_a as its own matrix
-        if (w.x3) |*m| {
-            try x.x3Proj(e, m.m.wo_a[gi] orelse return error.MissingProjection, in, out, R, false);
+        if (w.x3 != null and !fp8Prompt(w, 4)) {
+            try x.x3Proj(e, w.x3.?.m.wo_a[gi] orelse return error.MissingProjection, in, out, R, false);
             continue;
         }
         const wg: weights.Fp8 = .{ .w = plus(w.wo_a.w, gi * ol * kg), .s = plus(w.wo_a.s, gi * ol / 32 * (kg / 32)), .k = kg, .n = ol };
@@ -322,7 +331,7 @@ fn moe(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !vo
     g.route(x.p.route, e, .{ .logits = x.at(s.logits, o, 4 * c.experts), .bias = w.gate_b, .bias_vl = w.gate_bvl orelse w.gate_b, .image = x.at(s.image, o, 1), .picks = x.at(s.picks, o, 4 * K), .weights = x.at(s.wts, o, 4 * K) }, R, K, c.routed_scale);
     try cut(x, .route);
     ex.use(e, w.backing());
-    if (w.x3) |*m| return moeExl3(x, e, m, o);
+    if (w.x3) |*m| return moeExl3(x, e, w, m, o);
     const table: ex.Ref = .{ .buf = w.table };
     if (x.expert_loop) try expertsLoop(x, e, o, table) else try expertsMma(x, e, o, table);
     try cut(x, .experts);
@@ -335,8 +344,40 @@ fn moe(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !vo
     try cut(x, .shared);
 }
 
+var prefill_exl3_mask: ?u32 = null;
+
+/// Diagnostic TF_DSV41_PREFILL_EXL3: prompt sites (bit 1 lin, 2 half, 4 wo_a, 8 shared, 16 engram) kept on EXL3 copies.
+pub fn fp8Prompt(w: *const weights.Layer, bit: u32) bool {
+    if (!w.fp8_dense) return false;
+    if (w.x3) |*m| if (m.m.wq_a.k == 0) return true; // a lean layer has no EXL3 copies to fall back to
+    if (prefill_exl3_mask == null) {
+        const raw: []const u8 = if (std.c.getenv("TF_DSV41_PREFILL_EXL3")) |v| std.mem.span(v) else "";
+        prefill_exl3_mask = std.fmt.parseInt(u32, raw, 10) catch 0;
+    }
+    return prefill_exl3_mask.? & bit == 0;
+}
+
+/// The shared expert of rows [o, b) into sact/sactq/sout from hq2: the release FP8 weights on a mixed (fp8_dense) layer,
+/// as the non-EXL3 path and decode run them, else the EXL3 pack's trellis groups.
+fn sharedExpert(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, p: anytype, sh: anytype, o: u32) !void {
+    const c = x.c;
+    const s = x.s;
+    const R = x.b - o;
+    const H = c.hidden;
+    const W = c.expert_width;
+    if (fp8Prompt(w, 8)) {
+        try x.proj(e, x.at(s.hq2, o, 2 * H), w.shared[0], x.at(s.sg, o, 2 * W), R);
+        try x.proj(e, x.at(s.hq2, o, 2 * H), w.shared[2], x.at(s.su, o, 2 * W), R);
+        cl.swiglu(x.p, e, x.at(s.sg, o, 2 * W), x.at(s.su, o, 2 * W), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R * W, c.swiglu_limit);
+        try x.proj(e, x.at(s.sactq, o, 2 * W), w.shared[1], x.at(s.sout, o, 2 * H), R);
+        return;
+    }
+    try pipelines.exl3.gateUp(p, e, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
+    try x.x3Proj(e, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
+}
+
 /// The routed and shared experts of rows [o, b) on an EXL3 pack, 16 rows a launch: each reads act_quant(hn2).
-fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, m: *const weights.X3, o: u32) !void {
+fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, m: *const weights.X3, o: u32) !void {
     const c = x.c;
     const s = x.s;
     const R = x.b - o;
@@ -348,8 +389,7 @@ fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, m: *const weights.X3, o: u32) !v
     const sh = m.m.shared;
     if (p.tensorops_moe != null) {
         if (R >= 16 and pipelines.exl3.canTensorOpsMoE(p, m.experts, H, W, K, R)) {
-            try pipelines.exl3.gateUp(p, e, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
-            try x.x3Proj(e, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
+            try sharedExpert(x, e, w, p, sh, o);
             // one call: encodeMoE chunks rows by itself, so a short tail never re-enters the exact path
             if (try pipelines.exl3.expertsTensorOps(p, e, x.at(s.hq2, o, 2 * H), m.experts, x.at(s.picks, o, 4 * K), x.at(s.wts, o, 4 * K), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), s.act, s.eout, R, H, W, K, c.swiglu_limit, true)) {
                 try cut(x, .shared);
@@ -361,8 +401,7 @@ fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, m: *const weights.X3, o: u32) !v
     if (p.fast) |*fp| {
         const chunk_cap = pipelines.exl3.fastMaxRows(K);
         if (pipelines.exl3.canFastExperts(m.experts, H, W, K, @min(chunk_cap, R))) {
-            try pipelines.exl3.gateUp(p, e, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
-            try x.x3Proj(e, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
+            try sharedExpert(x, e, w, p, sh, o);
             var t = o;
             while (t < x.b) : (t += chunk_cap) {
                 const rows = @min(chunk_cap, x.b - t);
@@ -374,8 +413,7 @@ fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, m: *const weights.X3, o: u32) !v
     }
     try exactExpertCalls(ExactExpert{ .x = x, .e = e, .m = m }, o, x.b, .{ .rows = 0, .k = H, .n = W, .experts = c.experts, .topk = K });
     try cut(x, .experts);
-    try pipelines.exl3.gateUp(p, e, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
-    try x.x3Proj(e, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
+    try sharedExpert(x, e, w, p, sh, o);
     cl.join(x.p, e, x.at(s.yr, o, 4 * H), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), R * H);
     try cut(x, .shared);
 }

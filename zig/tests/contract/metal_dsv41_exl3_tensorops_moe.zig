@@ -21,7 +21,7 @@ const control_from = "0x83DCD12Du";
 const control_to = "0x83DCD12Eu";
 
 const Kind = enum { gate, up, down };
-const Mode = enum { low, high, books, control, tail };
+const Mode = enum { low, high, books, control, tail, matched };
 const Variant = struct { mode: Mode = .low };
 
 fn sh(rows: usize, n: usize, k: usize) c.Shape {
@@ -93,6 +93,7 @@ fn dim(kind: Kind, hidden: usize, width: usize) struct { k: usize, n: usize } {
 fn halvesFor(mode: Mode, kind: Kind, e: usize) u16 {
     const kk = @backingInt(kind);
     return switch (mode) {
+        .matched => ([_]u16{ 4, 6, 7, 8, 10, 12 })[e % 6],
         .low => if ((e + kk) % 2 == 0) 4 else 6,
         .high => switch ((e + kk) % 3) {
             0 => 8,
@@ -299,7 +300,7 @@ pub const Proj = struct {
         }
         for (p.x_h) |*v| v.* = c.toBf16(if (fill == .stress) 0.25 else rng.float(f32) * 2 - 1);
         for (p.shared_h) |*v| v.* = c.toBf16(rng.float(f32) * 2 - 1);
-        const used: u32 = if (p.v.mode == .low) experts - 2 else experts;
+        const used: u32 = if (p.v.mode == .low or p.v.mode == .matched) experts - 2 else experts;
         for (0..slots) |i| {
             const row = i / picks;
             const pick = i % picks;
@@ -335,7 +336,7 @@ pub const Proj = struct {
     }
 
     fn runFast(p: *Proj) !void {
-        if (p.v.mode == .tail) return;
+        if (p.v.mode == .tail or p.v.mode == .matched) return;
         const pass = p.rrig.begin();
         for (p.ref_backing.items) |b| pass.e.useResource(b, mtl.ResourceUsage.read);
         const fp = if (p.pipes.fast) |*q| q else return error.FastPipelinesMissing;
@@ -582,4 +583,46 @@ test "dsv41 exl3 suite: tensorops moe chunks 2049 rows into two launches without
     try std.testing.expect(try p.tensorCall(pass.e, 2049, 512, 256));
     try p.rig.finish(pass);
     try std.testing.expectEqual(moe.Stats{ .tensorops = 2, .fallback = 0 }, moe.stats());
+}
+
+test "dsv41 exl3 suite: matched widths reuse stable slots and give generic tensor bytes for all six buckets" {
+    const device = try mtl.Device.init();
+    defer device.deinit();
+    if (!device.tensorUnits()) return error.SkipZigTest;
+    const queue = try device.queue();
+    defer queue.deinit();
+    const a = std.testing.allocator;
+    var p = try Proj.init(a, device, queue, .{ .mode = .matched }, "mul1 plan reuse");
+    defer p.deinit();
+    for ([_]usize{ 1, 17, 65, 2048, 2049 }) |rows| {
+        try std.testing.expect(try p.prepare(sh(rows, 256, 512), .random, 0xabc0 + rows));
+        try p.run();
+        const got = try a.dupe(u8, try p.rig.outputBytes());
+        defer a.free(got);
+        const plan: *const moe.Plan = @ptrCast(@alignCast(p.pipes.tensorops_moe.?.plan_buf.contents()));
+        // The last launch may be the single-row remainder of a split prompt.
+        const first = (rows - 1) / moe.max_rows * moe.max_rows * picks;
+        const ids = p.ids_h[first..];
+        var cursor: usize = 0;
+        for (0..experts) |expert| {
+            try std.testing.expectEqual(cursor, plan.offsets[expert]);
+            for (ids, 0..) |id, slot| {
+                if (id != expert) continue;
+                try std.testing.expectEqual(slot, plan.order[cursor]);
+                cursor += 1;
+            }
+        }
+        try std.testing.expectEqual(ids.len, plan.offsets[experts]);
+        try std.testing.expectEqual(4, plan.ind[6][0]);
+        try std.testing.expectEqual(2, plan.reverse_ind[6][0]);
+        // A dormant expert breaks both predicates without changing any weights read.
+        const descs: [*]ex.ExpertDescriptor = @ptrCast(@alignCast(p.descs.buf.contents() + p.descs.off));
+        descs[2 * experts - 1].codebook = @backingInt(fmt.Codebook.mcg);
+        descs[2 * experts - 1].halves = 4;
+        @memset(p.rig.bytes(p.y, got.len), 0xa5);
+        try p.run();
+        try std.testing.expectEqual(2, plan.ind[6][0]);
+        try std.testing.expectEqualSlices(u8, got, try p.rig.outputBytes());
+        try std.testing.expect(try p.rig.intact());
+    }
 }
